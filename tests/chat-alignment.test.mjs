@@ -267,3 +267,61 @@ test("CC native detection accepts the background lane and a stripped UA suffix",
   assert.equal(native({ "x-app": "web" }), false);
   assert.equal(native({ "anthropic-beta": "" }), false);
 });
+
+// Shapes captured from a real Claude Code 2.1.332 (interactive `cli` and `claude -p` `sdk-cli`).
+// The CLI puts its own <system-reminder> block ahead of the user's text, and the build hash is
+// taken over the user's first text block, so "say ok" hashes to 9a2 and the reminder would not.
+const SDK_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+const CLI_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
+function realCliPayload({ entrypoint, turnOrigin, identity, version = "2.1.332", hash = "9a2" }) {
+  return {
+    model: "claude-opus-5-5", max_tokens: 128000, stream: true,
+    system: [
+      { type: "text", text: `x-anthropic-billing-header: cc_version=${version}.${hash}; cc_entrypoint=${entrypoint}; cch=00000; cc_turn_origin=${turnOrigin}; cc_prompt_index=1; cc_turn_index=1;` },
+      { type: "text", text: identity },
+      { type: "text", text: "Caller system prompt", cache_control: { type: "ephemeral", ttl: "1h" } },
+    ],
+    messages: [{ role: "user", content: [
+      { type: "text", text: "<system-reminder>\nAttribution for git commits</system-reminder>" },
+      { type: "text", text: "say ok" },
+    ] }],
+    metadata: { user_id: JSON.stringify({ device_id: "ef".repeat(32), account_uuid: accountId, session_id: "30000000-0000-4000-8000-000000000004" }) },
+  };
+}
+function nativeHeaders(entrypoint, version = "2.1.332") {
+  return new Headers({ "user-agent": `claude-cli/${version} (external, ${entrypoint})`, "x-app": "cli", "anthropic-beta": "claude-code-20250219" });
+}
+test("CC native build hash: the client's value is kept, and recomputed over the first text block when the version differs", () => {
+  const same = prepare(realCliPayload({ entrypoint: "cli", turnOrigin: "human", identity: CLI_IDENTITY }), { sourceHeaders: nativeHeaders("cli") });
+  assert.equal(same.native, true);
+  assert.match(same.payload.system[0].text, /cc_version=2\.1\.332\.9a2;/, "a hash the client computed for Relay's own version is not recomputed");
+  // A hash that is only reproducible by the real rule (first text block, reminder skipped) must survive.
+  const other = prepare(realCliPayload({ entrypoint: "cli", turnOrigin: "human", identity: CLI_IDENTITY, version: "2.1.300", hash: "zzz" }),
+    { sourceHeaders: nativeHeaders("cli", "2.1.300") });
+  // Relay states 2.1.332, so the hash is recomputed: over "say ok", not over the reminder block.
+  assert.match(other.payload.system[0].text, /cc_version=2\.1\.332\.9a2;/);
+  assert.doesNotMatch(other.payload.system[0].text, /cc_version=2\.1\.332\.7b8;/);
+});
+test("CC native non-cli caller leaves as the interactive CLI in entrypoint, turn origin and identity together", () => {
+  for (const entrypoint of ["sdk-cli", "sdk-ts", "claude-vscode"]) {
+    const identity = entrypoint.startsWith("sdk") ? SDK_IDENTITY : CLI_IDENTITY;
+    const result = prepare(realCliPayload({ entrypoint, turnOrigin: entrypoint.startsWith("sdk") ? "sdk" : "human", identity }),
+      { sourceHeaders: nativeHeaders(entrypoint) });
+    assert.equal(result.native, true, entrypoint);
+    const billing = result.payload.system[0].text;
+    assert.match(billing, /cc_entrypoint=cli;/, entrypoint);
+    assert.match(billing, /cc_turn_origin=human;/, entrypoint);
+    assert.doesNotMatch(billing, /cc_turn_origin=sdk;/, entrypoint);
+    assert.equal(result.payload.system[1].text, CLI_IDENTITY, entrypoint);
+    assert.equal(result.payload.system[2].text, "Caller system prompt", "the caller's own system text is untouched");
+    assert.match(billing, /cc_prompt_index=1; cc_turn_index=1;/, "other billing fields stay");
+  }
+  const variant = realCliPayload({ entrypoint: "sdk-cli", turnOrigin: "sdk", identity: "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK." });
+  assert.equal(prepare(variant, { sourceHeaders: nativeHeaders("sdk-cli") }).payload.system[1].text, CLI_IDENTITY);
+});
+test("CC native interactive cli request is left as the client sent it", () => {
+  const original = realCliPayload({ entrypoint: "cli", turnOrigin: "human", identity: CLI_IDENTITY });
+  const result = prepare(structuredClone(original), { sourceHeaders: nativeHeaders("cli") });
+  assert.deepEqual(result.payload.system.slice(1), original.system.slice(1));
+  assert.match(result.payload.system[0].text, /cc_entrypoint=cli; cch=[0-9a-f]{5}; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;/);
+});
