@@ -30,7 +30,7 @@ export async function proxiedFetch(
   proxy: CredentialProxyConfig | null | undefined,
 ): Promise<Response> {
   if (!proxy?.enabled) {
-    return fetch(url, init);
+    return fetchWithDnsRetry(url, init);
   }
 
   const proxyKey = proxyUrl(proxy);
@@ -50,6 +50,36 @@ export async function proxiedFetch(
       throw wrapProxyError(proxy, retryError);
     }
   }
+}
+
+// fetch() only rejects with these before any upstream response exists: the name
+// did not resolve or the TCP connect timed out. Nothing was sent, so one retry
+// cannot duplicate a request and the client has not been written to yet.
+const DIRECT_RETRY_ERROR_CODES = new Set(["EAI_AGAIN", "ETIMEDOUT"]);
+const DIRECT_RETRY_DELAY_MS = 300;
+
+async function fetchWithDnsRetry(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (init.signal?.aborted || !isReplayableBody(init.body) || !hasErrorCode(error, DIRECT_RETRY_ERROR_CODES)) {
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, DIRECT_RETRY_DELAY_MS));
+    return fetch(url, init);
+  }
+}
+
+function isReplayableBody(body: RequestInit["body"]) {
+  return body == null || typeof body === "string" || body instanceof Uint8Array || body instanceof ArrayBuffer || body instanceof URLSearchParams;
+}
+
+function hasErrorCode(error: unknown, codes: Set<string>, depth = 0): boolean {
+  if (!error || typeof error !== "object" || depth > 4) {
+    return false;
+  }
+  const { code, cause } = error as { code?: unknown; cause?: unknown };
+  return (typeof code === "string" && codes.has(code)) || hasErrorCode(cause, codes, depth + 1);
 }
 
 async function doProxyFetch(
