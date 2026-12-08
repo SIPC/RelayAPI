@@ -302,3 +302,26 @@ test("CC native build hash: the client's value is kept, and recomputed over the 
   assert.match(other.payload.system[0].text, /cc_version=2\.1\.332\.9a2;/);
   assert.doesNotMatch(other.payload.system[0].text, /cc_version=2\.1\.332\.7b8;/);
 });
+test("CC native non-cli caller leaves as the interactive CLI in entrypoint, turn origin and identity together", () => {
+  for (const entrypoint of ["sdk-cli", "sdk-ts", "claude-vscode"]) {
+    const identity = entrypoint.startsWith("sdk") ? SDK_IDENTITY : CLI_IDENTITY;
+    const result = prepare(realCliPayload({ entrypoint, turnOrigin: entrypoint.startsWith("sdk") ? "sdk" : "human", identity }),
+      { sourceHeaders: nativeHeaders(entrypoint) });
+    assert.equal(result.native, true, entrypoint);
+    const billing = result.payload.system[0].text;
+    assert.match(billing, /cc_entrypoint=cli;/, entrypoint);
+    assert.match(billing, /cc_turn_origin=human;/, entrypoint);
+    assert.doesNotMatch(billing, /cc_turn_origin=sdk;/, entrypoint);
+    assert.equal(result.payload.system[1].text, CLI_IDENTITY, entrypoint);
+    assert.equal(result.payload.system[2].text, "Caller system prompt", "the caller's own system text is untouched");
+    assert.match(billing, /cc_prompt_index=1; cc_turn_index=1;/, "other billing fields stay");
+  }
+  const variant = realCliPayload({ entrypoint: "sdk-cli", turnOrigin: "sdk", identity: "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK." });
+  assert.equal(prepare(variant, { sourceHeaders: nativeHeaders("sdk-cli") }).payload.system[1].text, CLI_IDENTITY);
+});
+test("CC native interactive cli request is left as the client sent it", () => {
+  const original = realCliPayload({ entrypoint: "cli", turnOrigin: "human", identity: CLI_IDENTITY });
+  const result = prepare(structuredClone(original), { sourceHeaders: nativeHeaders("cli") });
+  assert.deepEqual(result.payload.system.slice(1), original.system.slice(1));
+  assert.match(result.payload.system[0].text, /cc_entrypoint=cli; cch=[0-9a-f]{5}; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;/);
+});

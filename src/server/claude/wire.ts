@@ -316,13 +316,23 @@ function claudeFingerprintText(content: unknown) {
   }
   return "";
 }
+// Identity sentences the CLI writes only when it runs as an Agent SDK client.
+const CLAUDE_AGENT_SDK_IDENTITIES = new Set([
+  "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+  "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+]);
 // A native caller's billing block names its own CLI version and entrypoint. Relay sends
 // its own Claude Code profile, so the block is restated for that profile; the caller's
 // other billing fields stay, and CCH is signed afterwards over the result.
 // The caller's build hash is correct for its own version, so it is kept when the version
 // already matches Relay's and recomputed only when the version changes.
+// A caller that is not the interactive CLI (sdk-cli, sdk-ts, claude-vscode, ...) leaves
+// as the interactive CLI in all three places the CLI states it together: the entrypoint,
+// the turn origin and the identity sentence. Any one of them alone is a combination the
+// real CLI never sends.
 export function alignClaudeBillingVersion(payload: RecordValue, userAgent: string) {
-  const first = record(Array.isArray(payload.system) ? payload.system[0] : null);
+  const system = Array.isArray(payload.system) ? payload.system : [];
+  const first = record(system[0]);
   const billing = text(first?.text);
   if (!first || !billing.startsWith("x-anthropic-billing-header:")) return;
   let next = String(first.text);
@@ -332,7 +342,15 @@ export function alignClaudeBillingVersion(payload: RecordValue, userAgent: strin
     const firstUser = (Array.isArray(payload.messages) ? payload.messages as RecordValue[] : []).find((message) => message.role === "user");
     next = next.replace(/cc_version=[^;]*;/, "cc_version=" + version + "." + claudeBuildHash(claudeFingerprintText(firstUser?.content), version) + ";");
   }
-  first.text = next.replace(/cc_entrypoint=[^;]*;/, "cc_entrypoint=cli;");
+  const entrypoint = /cc_entrypoint=([^;]*);/.exec(next)?.[1];
+  if (entrypoint !== undefined && entrypoint !== "cli") {
+    next = next.replace(/cc_entrypoint=[^;]*;/, "cc_entrypoint=cli;").replace(/cc_turn_origin=sdk;/, "cc_turn_origin=human;");
+    for (const block of system.slice(1)) {
+      const item = record(block);
+      if (item && CLAUDE_AGENT_SDK_IDENTITIES.has(text(item.text))) item.text = CLAUDE_CODE_IDENTITY;
+    }
+  }
+  first.text = next;
 }
 export function cloakClaudeRequest(
   payload: RecordValue,
