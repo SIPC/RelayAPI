@@ -1,5 +1,7 @@
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    const { installCachingDns } = await import("./src/server/net/dns");
+    installCachingDns();
     const { initializeWebAccessKey } =
       await import("./src/server/services/webAccess");
     const { startCodexCredentialRefreshScheduler } =
