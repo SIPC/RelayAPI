@@ -3,6 +3,12 @@ services:
     image: sipcink/relay-api:latest
     container_name: relay-api
     restart: unless-stopped
+    # Docker's embedded resolver forwards to the host's nameserver only. List more than one
+    # so a lost UDP packet to a single server does not turn into EAI_AGAIN (about 5s per lookup).
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+      - 8.8.4.4
     ports:
       - "3000:3000"
     environment:
