@@ -301,23 +301,38 @@ function claudeCliVersion(userAgent: string) {
   return /claude-cli\/([\d.]+)/.exec(userAgent)?.[1] || "2.1.332";
 }
 // Claude Code's 3-character build fingerprint in cc_version, over its first user message.
-function claudeBuildHash(firstUserContent: unknown, version: string) {
-  const fingerprintText = contentText(firstUserContent);
+function claudeBuildHash(fingerprintText: string, version: string) {
   // Native JavaScript indices sample UTF-16 code units, not Unicode code points.
   return crypto.createHash("sha256").update("59cf53e54c78" + [4, 7, 20].map((i) => fingerprintText[i] || "0").join("") + version).digest("hex").slice(0, 3);
+}
+// Claude Code's build fingerprint hashes the first text block of the first user message,
+// not the <system-reminder> blocks the CLI injects ahead of it on the wire.
+function claudeFingerprintText(content: unknown) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  for (const part of content) {
+    const item = record(part);
+    if (item?.type === "text" && typeof item.text === "string" && !item.text.startsWith("<system-reminder>")) return item.text;
+  }
+  return "";
 }
 // A native caller's billing block names its own CLI version and entrypoint. Relay sends
 // its own Claude Code profile, so the block is restated for that profile; the caller's
 // other billing fields stay, and CCH is signed afterwards over the result.
+// The caller's build hash is correct for its own version, so it is kept when the version
+// already matches Relay's and recomputed only when the version changes.
 export function alignClaudeBillingVersion(payload: RecordValue, userAgent: string) {
   const first = record(Array.isArray(payload.system) ? payload.system[0] : null);
   const billing = text(first?.text);
   if (!first || !billing.startsWith("x-anthropic-billing-header:")) return;
+  let next = String(first.text);
   const version = claudeCliVersion(userAgent);
-  const firstUser = (Array.isArray(payload.messages) ? payload.messages as RecordValue[] : []).find((message) => message.role === "user");
-  first.text = String(first.text)
-    .replace(/cc_version=[^;]*;/, "cc_version=" + version + "." + claudeBuildHash(firstUser?.content, version) + ";")
-    .replace(/cc_entrypoint=[^;]*;/, "cc_entrypoint=cli;");
+  const caller = /cc_version=([^;]*);/.exec(next)?.[1] ?? "";
+  if (caller && caller.slice(0, caller.lastIndexOf(".")) !== version) {
+    const firstUser = (Array.isArray(payload.messages) ? payload.messages as RecordValue[] : []).find((message) => message.role === "user");
+    next = next.replace(/cc_version=[^;]*;/, "cc_version=" + version + "." + claudeBuildHash(claudeFingerprintText(firstUser?.content), version) + ";");
+  }
+  first.text = next.replace(/cc_entrypoint=[^;]*;/, "cc_entrypoint=cli;");
 }
 export function cloakClaudeRequest(
   payload: RecordValue,
@@ -336,7 +351,7 @@ export function cloakClaudeRequest(
   const messages = Array.isArray(payload.messages) ? payload.messages as RecordValue[] : [];
   const firstUserIndex = messages.findIndex((message) => message.role === "user");
   const firstUser = messages[firstUserIndex];
-  const billing = "x-anthropic-billing-header: cc_version=" + version + "." + claudeBuildHash(firstUser?.content, version)
+  const billing = "x-anthropic-billing-header: cc_version=" + version + "." + claudeBuildHash(contentText(firstUser?.content), version)
     + "; cc_entrypoint=cli; cch=00000;" + (input.workload ? " cc_workload=" + input.workload + ";" : "");
   payload.system = [
     { type: "text", text: billing },

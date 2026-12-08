@@ -485,7 +485,7 @@ test("Native and converted Claude OAuth requests leave with Relay's Claude Code 
   const sessionId = "20000000-0000-4000-8000-000000000004";
   const firstUser = "Inspect the repository layout";
   const native = { model, stream: false, max_tokens: 100, messages: [{ role: "user", content: firstUser }],
-    system: [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.332.f00; cc_entrypoint=sdk-cli; cch=00000; cc_workload=cron;" },
+    system: [{ type: "text", text: "x-anthropic-billing-header: cc_version=2.1.332.0ce; cc_entrypoint=sdk-cli; cch=00000; cc_workload=cron;" },
       { type: "text", text: system }],
     tools: [{ type: "advisor_20260301", name: "advisor" }],
     metadata: { user_id: JSON.stringify({ device_id: "cd".repeat(32), account_uuid: accountId, session_id: sessionId }) } };
