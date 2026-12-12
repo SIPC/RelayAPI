@@ -100,6 +100,15 @@ const upstream = http.createServer(async (req, res) => {
       res.end();
       return;
     }
+    if (mode === "codex-split-mid-line") {
+      // A network read can end anywhere in a data line, here right before a colon.
+      const bytes = Buffer.from(events.map((event) => "data: " + JSON.stringify(event) + "\n\n").join(""));
+      const cut = bytes.indexOf(':{"input_tokens"');
+      res.write(bytes.subarray(0, cut));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      res.write(bytes.subarray(cut));
+      res.end(); return;
+    }
     if (mode === "codex-split-frames") {
       // One SSE frame spanning several network reads, as when response.created echoes a large tools list.
       const big = { ...response, tools: [{ type: "function", name: "t", description: "a".repeat(3000) }], output: [] };
@@ -418,6 +427,13 @@ test("Codex Responses socket failure preserves partial output, emits an error an
   assert.ok(text.includes("你好"));
   assert.match(text, /event: error\ndata: .*upstream_stream_incomplete/);
   assert.doesNotMatch(text, /response\.completed|\[DONE\]|UND_ERR_SOCKET/);
+  // Clients such as Codex discard an event without a top-level type, and read the
+  // code and message of an "error" event from its own fields.
+  const errorEvent = JSON.parse(text.match(/event: error\ndata: (.*)/)[1]);
+  assert.equal(errorEvent.type, "error");
+  assert.equal(errorEvent.code, "upstream_stream_incomplete");
+  assert.equal(errorEvent.message, "Upstream stream error");
+  assert.equal(errorEvent.error.code, "upstream_stream_incomplete");
   const row = log(channel);
   assert.equal(row.status_code, 502);
   assert.equal(row.error_code, "stream_error");
@@ -439,6 +455,19 @@ test("Codex Responses streams frames that arrive split across upstream reads", {
   assert.equal(log(channel).status_code, 200);
 });
 
+test("Codex Responses keeps a response.completed that a network read cut mid-line", { timeout: 5000 }, async () => {
+  mode = "codex-split-mid-line";
+  const { channel, key, model } = setup("codex");
+  const response = await handleResponses(request(key, { model, input: "Hi", stream: true }, "/v1/responses"));
+  const text = await response.text();
+  assert.doesNotMatch(text, /event: error/);
+  const completed = text.split("\n").filter((line) => line.startsWith("data: ")).map((line) => JSON.parse(line.slice(6)))
+    .find((event) => event.type === "response.completed");
+  assert.equal(completed?.response.usage.total_tokens, 15);
+  for (const line of text.split("\n")) assert.ok(line === "" || /^(event|data): /.test(line), "stray line: " + line);
+  assert.equal(log(channel).status_code, 200);
+});
+
 test("Codex Responses still reports an EOF without completion as a failure", async () => {
   mode = "codex-truncated";
   const { channel, key, model } = setup("codex");
@@ -446,6 +475,7 @@ test("Codex Responses still reports an EOF without completion as a failure", asy
   const text = await response.text();
   assert.match(text, /Upstream stream ended before completion/);
   assert.doesNotMatch(text, /response\.completed/);
+  assert.equal(JSON.parse(text.match(/event: error\ndata: (.*)/)[1]).type, "error");
   assert.equal(log(channel).error_code, "stream_error");
 });
 

@@ -16,6 +16,8 @@ export class CodexResponsesSseFramer {
       return [] as ParsedCodexSseFrame[];
     }
 
+    // Chunk boundaries fall anywhere, including inside a data line, so text is only
+    // separated from what came before when that line is already a complete JSON value.
     if (responsesSseNeedsLineBreak(this.pending, text)) {
       this.pending += "\n";
     }
@@ -37,7 +39,12 @@ export class CodexResponsesSseFramer {
       return frames;
     }
 
-    if (responsesSseCanEmitWithoutDelimiter(this.pending)) {
+    // Some upstreams omit the blank line between events. Emit early only when every
+    // line is complete; otherwise a data line cut by a chunk boundary would be split.
+    if (
+      /\n$/.test(this.pending) &&
+      responsesSseCanEmitWithoutDelimiter(this.pending)
+    ) {
       frames.push(this.repairFrame(this.pending));
       this.pending = "";
     }
@@ -264,22 +271,23 @@ function responsesSseDataLinesValid(text: string) {
   return true;
 }
 
+// An upstream that drops the newline between events leaves a finished data line
+// directly followed by the next field. A line cut by a chunk boundary is not valid
+// JSON yet, so it is never separated, even when the next chunk starts with ":".
 function responsesSseNeedsLineBreak(pending: string, next: string) {
-  if (!pending || !next) {
+  if (!pending || !next || /[\r\n]$/.test(pending) || /^[\r\n]/.test(next)) {
     return false;
   }
-  if (pending.endsWith("\n") || pending.endsWith("\r")) {
+  const lastLine = pending.slice(pending.lastIndexOf("\n") + 1).trim();
+  if (!lastLine.startsWith("data:")) {
     return false;
   }
-  if (next.startsWith("\n") || next.startsWith("\r")) {
-    return false;
-  }
-  const trimmed = next.trimStart();
-  if (!trimmed) {
+  const data = lastLine.slice(5).trim();
+  if (!data || (data !== "[DONE]" && !parseMaybeJson<unknown>(data))) {
     return false;
   }
   return ["data:", "event:", "id:", "retry:", ":"].some((prefix) =>
-    trimmed.startsWith(prefix),
+    next.trimStart().startsWith(prefix),
   );
 }
 

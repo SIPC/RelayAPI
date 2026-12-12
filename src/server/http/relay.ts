@@ -1962,13 +1962,17 @@ function handleCodexStreamFrame(
   }
 }
 
+// Responses API error event: the top-level type is how clients (Codex) recognise it,
+// the nested error object is what they read the code and message from.
 function codexStreamErrorFrame(error: unknown) {
+  const message = publicCodexStreamErrorMessage(error);
+  const code = "upstream_stream_incomplete";
   const payload = {
-    error: {
-      message: publicCodexStreamErrorMessage(error),
-      type: "stream_error",
-      code: "upstream_stream_incomplete",
-    },
+    type: "error",
+    code,
+    message,
+    param: null,
+    error: { message, type: "stream_error", code },
   };
   return `\nevent: error\ndata: ${JSON.stringify(payload)}\n\n`;
 }
