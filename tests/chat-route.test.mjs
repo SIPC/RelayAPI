@@ -100,6 +100,20 @@ const upstream = http.createServer(async (req, res) => {
       res.end();
       return;
     }
+    if (mode === "codex-split-frames") {
+      // One SSE frame spanning several network reads, as when response.created echoes a large tools list.
+      const big = { ...response, tools: [{ type: "function", name: "t", description: "a".repeat(3000) }], output: [] };
+      const framed = [{ type: "response.created", response: big }, ...events.slice(1)]
+        .map((event) => "data: " + JSON.stringify(event) + "\n\n");
+      for (const frame of framed) {
+        const bytes = Buffer.from(frame);
+        for (let i = 0; i < bytes.length; i += 1000) {
+          res.write(bytes.subarray(i, i + 1000));
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      }
+      res.end(); return;
+    }
     for (const event of events) res.write("data: " + JSON.stringify(event) + "\n\n");
     res.end(); return;
   }
@@ -411,6 +425,18 @@ test("Codex Responses socket failure preserves partial output, emits an error an
   assert.equal(getLogDb().prepare("SELECT count(*) n FROM request_logs WHERE channel_id=?").get(channel.id).n, 1);
   const detail = getLogDb().prepare("SELECT error_cause_json FROM request_log_details WHERE request_log_id=?").get(row.id);
   assert.match(detail.error_cause_json, /UND_ERR_SOCKET/);
+});
+
+test("Codex Responses streams frames that arrive split across upstream reads", { timeout: 5000 }, async () => {
+  mode = "codex-split-frames";
+  const { channel, key, model } = setup("codex");
+  const response = await handleResponses(request(key, { model, input: "Hi", stream: true }, "/v1/responses"));
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  assert.match(text, /"type":"response\.created"/);
+  assert.ok(text.includes("你好"));
+  assert.match(text, /"type":"response\.completed"/);
+  assert.equal(log(channel).status_code, 200);
 });
 
 test("Codex Responses still reports an EOF without completion as a failure", async () => {

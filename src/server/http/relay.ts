@@ -1863,7 +1863,8 @@ function createCodexUsageMeterStream(
     text: string,
     controller: ReadableStreamDefaultController<Uint8Array>,
   ) {
-    for (const frame of framer.push(text)) {
+    const frames = framer.push(text);
+    for (const frame of frames) {
       handleCodexStreamFrame(
         frame.event,
         (nextUsage) => {
@@ -1876,16 +1877,22 @@ function createCodexUsageMeterStream(
       );
       controller.enqueue(encoder.encode(frame.frame));
     }
+    return frames.length;
   }
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const { value, done } = await reader.read();
-        if (canceled) return;
-        if (!done) {
-          processText(decoder.decode(value, { stream: true }), controller);
-          return;
+        // A frame can span several upstream chunks (a large tools list echoed in
+        // response.created does). pull() is not called again unless it enqueued,
+        // so keep reading until a frame comes out or the upstream ends.
+        while (true) {
+          const { value, done } = await reader.read();
+          if (canceled) return;
+          if (done) break;
+          if (processText(decoder.decode(value, { stream: true }), controller) > 0) {
+            return;
+          }
         }
         const tail = decoder.decode();
         if (tail) {
