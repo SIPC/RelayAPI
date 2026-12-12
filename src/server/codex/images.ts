@@ -143,7 +143,7 @@ export function buildImagesApiResponseFromJsonText(
     || payload.data.some((image) => !hasImageResult(image))) {
     throw new HttpError(502, "image_generation_incomplete", "Upstream Images response contains no completed image");
   }
-  assertReportedModel(payload, requestedModel);
+  warnOnReportedModelMismatch(payload, requestedModel);
   return formatImageResult(payload, responseFormat);
 }
 
@@ -186,7 +186,7 @@ export function createImagesSseStream(
       input.onError(new Error(stringValue(error.message) || "Upstream image stream failed"));
       return frame + "\n\n";
     }
-    assertReportedModel(event, input.requestedModel);
+    warnOnReportedModelMismatch(event, input.requestedModel);
     if (type === input.streamPrefix + ".completed") {
       if (!hasImageResult(event) && !(Array.isArray(event.data) && event.data.length > 0
         && event.data.every(hasImageResult))) {
@@ -259,18 +259,20 @@ export function createImagesSseStream(
   });
 }
 
-function assertReportedModel(payload: Record<string, unknown>, requestedModel: string) {
+// The image has already been generated when this runs, so a differing model name
+// (for example the Codex backend's "gpt-image-2-codex") is logged, not turned into a 502.
+function warnOnReportedModelMismatch(payload: Record<string, unknown>, requestedModel: string) {
   const reported = stringValue(payload.model);
   if (reported) {
     const expected = unprefixedModel(requestedModel);
     const actual = unprefixedModel(reported);
     if (actual !== expected && !actual.startsWith(expected + "-")) {
-      throw new HttpError(502, "image_model_mismatch", "Requested " + expected + ", but upstream reported " + actual);
+      console.warn("Image model mismatch: requested " + expected + ", upstream reported " + actual);
     }
   }
   if (Array.isArray(payload.data)) {
     for (const image of payload.data) {
-      if (isRecord(image)) assertReportedModel(image, requestedModel);
+      if (isRecord(image)) warnOnReportedModelMismatch(image, requestedModel);
     }
   }
 }

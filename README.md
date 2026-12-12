@@ -128,7 +128,7 @@ curl http://localhost:3000/v1/images/generations \
 
 图片接口采用 CPA 的非 SIWC Codex 直连方式：复用渠道的 Codex OAuth access token、账号标识和代理，使用配置中的 Codex User-Agent，通过 HTTP 请求渠道地址加 `/images/generations` 或 `/images/edits`。默认渠道地址为 `https://chatgpt.com/backend-api/codex`，图片模型放在顶层 `model`；上传文件和遮罩会转换为 JSON data URL。即使凭据配置为 WebSocket，图片接口也使用 HTTP。
 
-此路径不经过 Responses 图片工具，不使用 Sol / Astra 主模型；API Key 和渠道白名单应允许请求的图片模型 ID。原生 JSON / SSE 图片结果及上游元数据会保留；`response_format: "url"` 会把 base64 图片转换为 data URL。若上游明确报告了不同的图片模型，返回 `image_model_mismatch`；若上游未返回模型标识，则不能仅凭请求 ID 确认实际模型。原生接口失败时不会回退到 Responses。RelayAPI 目前仍拒绝 Free 凭据的图片请求。
+此路径不经过 Responses 图片工具，不使用 Sol / Astra 主模型；API Key 和渠道白名单应允许请求的图片模型 ID。原生 JSON / SSE 图片结果及上游元数据会保留；`response_format: "url"` 会把 base64 图片转换为 data URL。若上游报告的图片模型与请求不同（例如 `gpt-image-2-codex`），图片已经生成，RelayAPI 仍正常返回图片并保留上游报告的 `model`，只记录一条警告日志，不再返回 `image_model_mismatch`，也不会降低渠道健康分；若上游未返回模型标识，则不能仅凭请求 ID 确认实际模型。原生接口失败时不会回退到 Responses。RelayAPI 目前仍拒绝 Free 凭据的图片请求。
 
 此前通过 Responses 图片工具指定 2.5 时，实测返回的工具模型为 `gpt-image-2-codex`；该结果只说明旧路径的行为。2026-10-24，原生直连的 Sunburst / Flare 两个 2.5 请求 ID 均已实测返回有效 PNG，但上游未提供实际模型标识，因此未独立确认后台模型版本。新增的 2.5 裸名及 2.6 系列沿用原生直连协议，仅通过隔离回归验证，尚未使用真实账号验证。部署时需在 API Key 和渠道的非空模型白名单中放行新 ID。
 

@@ -272,25 +272,29 @@ for (const model of models) {
     assert.equal(lastLog(channel).error_code, "stream_error");
   });
 
-  test(model + ": explicit model downgrade fails rather than returning a success image", async (t) => {
-    t.mock.method(console, "error", () => {});
+  test(model + ": a different upstream model name returns the image with that name and does not hurt the channel", async (t) => {
+    const warn = t.mock.method(console, "warn", () => {});
+    const reported = model.startsWith("gpt-image-2.6") ? "gpt-image-2.5" : "gpt-image-2-codex";
     reply = (_call, res) => {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({
-        model: model.startsWith("gpt-image-2.6") ? "gpt-image-2.5" : "gpt-image-2-codex",
-        data: [{ b64_json: "aW1hZ2U=" }],
-      }));
+      res.end(JSON.stringify({ model: reported, data: [{ b64_json: "aW1hZ2U=" }] }));
     };
     const { channel, apiKey } = setup({ model });
     const before = calls.length;
     const response = await handleImagesGenerations(request(apiKey, { model, prompt: "Draw" }));
-    assert.equal(response.status, 502);
-    assert.equal((await response.json()).error.code, "image_model_mismatch");
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.model, reported);
+    assert.equal(result.data[0].b64_json, "aW1hZ2U=");
     assert.equal(calls.length, before + 1);
     assert.equal(calls.at(-1).payload.model, model);
+    assert.ok(warn.mock.calls.some((call) => String(call.arguments[0]).includes("upstream reported " + reported)));
     assert.equal(lastLog(channel).model, model);
-    assert.equal(lastLog(channel).status_code, 502);
-    assert.equal(lastLog(channel).error_code, "image_model_mismatch");
+    assert.equal(lastLog(channel).status_code, 200);
+    assert.equal(lastLog(channel).error_code, null);
+    const after = getMainDb().prepare("SELECT health_score, status FROM channels WHERE id = ?").get(channel.id);
+    assert.equal(after.health_score, channel.healthScore);
+    assert.equal(after.status, channel.status);
   });
 
   test(model + ": Free plan and text-only key allowlist cannot send an image upstream", async (t) => {

@@ -126,14 +126,21 @@ test("native JSON preserves image metadata, multiple images and URL compatibilit
     { status: 502, code: "image_generation_incomplete" });
 });
 
-test("explicit upstream downgrade is rejected instead of being labelled 2.5", () => {
+test("an upstream model name that differs from the request is kept and logged, not rejected", (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
   for (const payload of [
     { model: "gpt-image-2-codex", data: [{ b64_json: "aW1hZ2U=" }] },
     { data: [{ model: "gpt-image-2-codex", b64_json: "aW1hZ2U=" }] },
   ]) {
-    assert.throws(() => buildImagesApiResponseFromJsonText(JSON.stringify(payload), "b64_json", imageModels[1]),
-      { status: 502, code: "image_model_mismatch" });
+    const before = warn.mock.callCount();
+    assert.deepEqual(buildImagesApiResponseFromJsonText(JSON.stringify(payload), "b64_json", imageModels[1]), payload);
+    assert.equal(warn.mock.callCount(), before + 1);
+    assert.match(String(warn.mock.calls.at(-1).arguments[0]), /requested gpt-image-2\.5-sunburst, upstream reported gpt-image-2-codex/);
   }
+  const before = warn.mock.callCount();
+  buildImagesApiResponseFromJsonText(
+    JSON.stringify({ model: "gpt-image-2.5-sunburst-2026-09-08", data: [{ b64_json: "aW1hZ2U=" }] }), "b64_json", imageModels[1]);
+  assert.equal(warn.mock.callCount(), before);
 });
 
 function chunked(text) {
@@ -173,11 +180,10 @@ for (const model of imageModels) {
     }
   }
 }
-test("native errors, truncated streams and explicit downgrades never log success", async () => {
+test("native errors and truncated streams never log success", async () => {
   const streams = [
     'event: error\ndata: {"type":"error","code":"denied","message":"No access"}\n\n',
     frame("image_generation", "partial_image", { b64_json: "cGFydA==" }),
-    frame("image_generation", "completed", { model: "gpt-image-2-codex", b64_json: "aW1hZ2U=" }),
   ];
   for (const upstream of streams) {
     let errors = 0;
@@ -190,6 +196,20 @@ test("native errors, truncated streams and explicit downgrades never log success
     assert.equal(errors, 1);
     assert.ok(text.includes("event: error"));
   }
+});
+test("a streamed completed event with a different model name still completes and keeps the name", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  let errors = 0;
+  let completed = 0;
+  const text = await new Response(createImagesSseStream(
+    chunked(frame("image_generation", "completed", { model: "gpt-image-2-codex", b64_json: "aW1hZ2U=" })), {
+      responseFormat: "b64_json", streamPrefix: "image_generation", requestedModel: imageModels[1],
+      onCompleted() { completed++; }, onError() { errors++; },
+    })).text();
+  assert.equal(completed, 1);
+  assert.equal(errors, 0);
+  assert.ok(text.includes('"model":"gpt-image-2-codex"'));
+  assert.ok(!text.includes("event: error"));
 });
 test("upstream body read failure becomes an image stream error", async () => {
   let errors = 0;
