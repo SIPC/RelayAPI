@@ -41,13 +41,27 @@ const REQUIRED_BY_BODY: Record<string, (payload: RecordValue) => boolean> = {
   "message-threads-2026-08-12": (payload) => record(payload.thread) !== undefined,
 };
 
+// The billing/attribution block and the sentences Claude Code writes as its own system identity. Sent as
+// a system block of their own through an API Key, Anthropic treats the request as Claude Code traffic and
+// answers "credit balance is too low" even when the organization has credit (a Max key that serves OpenAI-
+// format requests fine). The same blocks are dropped by CPA. A block counts only when the whole text is
+// one of them; identity text merged with other instructions is the caller's own prompt and stays.
+const CLAUDE_CODE_IDENTITIES = new Set([
+  "You are Claude Code, Anthropic's official CLI for Claude.",
+  "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+  "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+]);
+function isClaudeCodeSystemText(value: string) {
+  return value.trimStart().startsWith("x-anthropic-billing-header:") || CLAUDE_CODE_IDENTITIES.has(value.trim());
+}
+
 // An Anthropic API Key channel authenticates with the channel's key, not the caller's
 // client. Relay therefore builds the Anthropic-Beta header from the body it sends
 // instead of forwarding whatever the client declared: OAuth and Claude Code identity
 // betas (oauth-2025-04-20, claude-code-20250219), client display preferences
 // (redact-thinking, afk-mode) and unknown betas are dropped. Client identity fields
-// in the body (metadata.user_id, the Claude Code billing block, diagnostics) are
-// removed for the same reason; messages, system text, tools and thinking stay.
+// in the body (metadata.user_id, the Claude Code billing and identity blocks, diagnostics) are
+// removed for the same reason; messages, other system text, tools and thinking stay.
 export function prepareAnthropicApiPayload(input: RecordValue, headerBetas: string | null) {
   const payload: RecordValue = { ...input };
   const requested = requestedAnthropicBetas(headerBetas, betaList(payload.betas));
@@ -60,8 +74,10 @@ export function prepareAnthropicApiPayload(input: RecordValue, headerBetas: stri
     if (Object.keys(rest).length) payload.metadata = rest;
     else delete payload.metadata;
   }
-  if (Array.isArray(payload.system)) {
-    const system = payload.system.filter((block) => !text(record(block)?.text).startsWith("x-anthropic-billing-header:"));
+  if (typeof payload.system === "string") {
+    if (isClaudeCodeSystemText(payload.system)) delete payload.system;
+  } else if (Array.isArray(payload.system)) {
+    const system = payload.system.filter((block) => !isClaudeCodeSystemText(text(record(block)?.text)));
     if (system.length !== payload.system.length) {
       if (system.length) payload.system = system;
       else delete payload.system;

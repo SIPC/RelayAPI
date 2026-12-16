@@ -591,7 +591,7 @@ test("Anthropic API Key Messages builds Anthropic-Beta from the body and drops C
   assert.equal(sent.model, "claude-opus-5-5");
   assert.deepEqual(sent.messages, messages, "Conversation, thinking signatures and per-turn controls are kept");
   assert.deepEqual(sent.tools, tools);
-  assert.deepEqual(sent.system, payload.system.slice(1), "Only the billing block is removed; system text and cache markers stay");
+  assert.deepEqual(sent.system, payload.system.slice(2), "The billing and Claude Code identity blocks are removed; system text and cache markers stay");
   assert.deepEqual(sent.thinking, { ...payload.thinking, block_binding: { prefix_mismatch_behavior: "drop_block" } },
     "Replayed thinking from another channel must not fail the request: foreign blocks are dropped upstream");
   assert.deepEqual(sent.output_config, payload.output_config);
@@ -624,6 +624,26 @@ test("Anthropic API Key Messages: block_binding is added only when adaptive thin
   assert.equal(manual.payload.thinking.block_binding, undefined, "Only adaptive thinking accepts block_binding on every model");
   const own = await send({ type: "adaptive", block_binding: { prefix_mismatch_behavior: "error" } }, replay);
   assert.deepEqual(own.payload.thinking.block_binding, { prefix_mismatch_behavior: "error" });
+});
+
+test("Anthropic API Key Messages: a standalone Claude Code identity block is dropped, the same text inside the caller's own prompt is kept", { timeout: 15000 }, async () => {
+  const fixture = setup("anthropic", { model: "claude-opus-5-5" });
+  const identities = ["You are Claude Code, Anthropic's official CLI for Claude.",
+    "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK."];
+  const own = { type: "text", text: "Work in the user's repository." };
+  const send = async (system) => (await sendMessages(fixture, { model: fixture.model, messages: [{ role: "user", content: "Hi" }], system })).payload.system;
+  for (const identity of identities) {
+    const kept = (await send([{ type: "text", text: identity + "\n" }, own])).map((block) => block.text);
+    assert.deepEqual(kept, [own.text], "Each identity sentence is dropped as a block of its own, ignoring surrounding whitespace");
+  }
+  assert.equal(await send([{ type: "text", text: identities[0] }]), undefined, "A system that held only the identity is removed");
+  assert.equal(await send(identities[2]), undefined, "String-form system is handled the same way");
+  assert.deepEqual((await send("Work in the user's repository.")).map((block) => block.text), [own.text], "A plain string system stays");
+  const merged = [{ type: "text", text: identities[0] + "\n\n" + own.text }];
+  assert.deepEqual((await send(merged)).map((block) => block.text), [merged[0].text], "Identity merged with the caller's own instructions is the caller's prompt and stays");
+  const after = [own, { type: "text", text: identities[0] }];
+  assert.deepEqual((await send(after)).map((block) => block.text), [own.text], "Position does not matter for a block that is only the identity");
 });
 
 // Where each outgoing cache breakpoint sits, in Anthropic's evaluation order (tools, system, messages),
