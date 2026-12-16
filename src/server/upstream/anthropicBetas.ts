@@ -67,7 +67,21 @@ export function prepareAnthropicApiPayload(input: RecordValue, headerBetas: stri
       else delete payload.system;
     }
   }
+  dropForeignThinking(payload);
   return { payload, beta: anthropicBodyBetas(payload, requested).join(",") };
+}
+
+// Thinking signatures are bound to the conversation and credential that produced them. A session that
+// started on a Claude OAuth channel and moved to an API Key channel replays blocks this key never
+// issued, and Anthropic rejects the whole request ("bound to a different conversation"). Blocks that
+// pass the check are kept; only failing ones are dropped. Sent only when the body replays thinking and
+// thinking is adaptive (the one mode every model accepts block_binding with); a caller's own setting wins.
+function dropForeignThinking(payload: RecordValue) {
+  const thinking = record(payload.thinking);
+  if (thinking?.type !== "adaptive" || thinking.block_binding !== undefined) return;
+  const replays = messages(payload).some((message) => Array.isArray(message.content) &&
+    message.content.some((block) => ["thinking", "redacted_thinking"].includes(text(record(block)?.type))));
+  if (replays) payload.thinking = { ...thinking, block_binding: { prefix_mismatch_behavior: "drop_block" } };
 }
 
 // The feature betas a body needs, shared with the Claude OAuth profile: requested betas count only as

@@ -581,7 +581,8 @@ test("Anthropic API Key Messages builds Anthropic-Beta from the body and drops C
   assertAuth(call, fixture, "text/event-stream");
   assert.deepEqual(call.headers["anthropic-beta"].split(","), [
     "interleaved-thinking-2025-05-14", "thinking-token-count-2026-05-13",
-    "effort-2025-11-24", "per-turn-control-2026-07-01", "structured-outputs-2025-12-15", "extended-cache-ttl-2025-04-11",
+    "effort-2025-11-24", "per-turn-control-2026-07-01", "structured-outputs-2025-12-15", "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
   ], "Identity, display and unused betas are dropped; betas the body depends on are added");
   for (const name of ["user-agent", "x-app", "x-claude-code-session-id", "x-stainless-os", "anthropic-dangerous-direct-browser-access"]) {
     assert.ok(!call.headers[name]?.includes?.("synthetic-downstream") && call.headers[name] !== "cli", name);
@@ -591,7 +592,8 @@ test("Anthropic API Key Messages builds Anthropic-Beta from the body and drops C
   assert.deepEqual(sent.messages, messages, "Conversation, thinking signatures and per-turn controls are kept");
   assert.deepEqual(sent.tools, tools);
   assert.deepEqual(sent.system, payload.system.slice(1), "Only the billing block is removed; system text and cache markers stay");
-  assert.deepEqual(sent.thinking, payload.thinking);
+  assert.deepEqual(sent.thinking, { ...payload.thinking, block_binding: { prefix_mismatch_behavior: "drop_block" } },
+    "Replayed thinking from another channel must not fail the request: foreign blocks are dropped upstream");
   assert.deepEqual(sent.output_config, payload.output_config);
   assert.equal(sent.metadata, undefined);
   assert.equal(sent.diagnostics, undefined);
@@ -605,6 +607,23 @@ test("Anthropic API Key Messages builds Anthropic-Beta from the body and drops C
   await chat.text();
   assert.equal(calls[0].headers["anthropic-beta"], "context-1m-2025-08-07");
   assert.equal(calls[0].payload.betas, undefined, "Body betas are moved to the header");
+});
+
+test("Anthropic API Key Messages: block_binding is added only when adaptive thinking replays thinking blocks and a caller's own setting wins", { timeout: 15000 }, async () => {
+  const fixture = setup("anthropic", { model: "claude-opus-5-5" });
+  const replay = [{ role: "user", content: "Hi" },
+    { role: "assistant", content: [{ type: "thinking", thinking: "plan", signature: "sig-synthetic" }, { type: "text", text: "Hello" }] },
+    { role: "user", content: "Go on" }];
+  const send = (thinking, messages) => sendMessages(fixture, { model: fixture.model, messages, thinking }, { "anthropic-version": "2023-06-01" });
+  const added = await send({ type: "adaptive" }, replay);
+  assert.deepEqual(added.payload.thinking.block_binding, { prefix_mismatch_behavior: "drop_block" });
+  assert.ok(added.headers["anthropic-beta"].split(",").includes("thinking-binding-controls-2026-08-01"));
+  const plain = await send({ type: "adaptive" }, [{ role: "user", content: "Hi" }]);
+  assert.equal(plain.payload.thinking.block_binding, undefined, "Nothing to validate, so nothing is added");
+  const manual = await send({ type: "enabled", budget_tokens: 2048 }, replay);
+  assert.equal(manual.payload.thinking.block_binding, undefined, "Only adaptive thinking accepts block_binding on every model");
+  const own = await send({ type: "adaptive", block_binding: { prefix_mismatch_behavior: "error" } }, replay);
+  assert.deepEqual(own.payload.thinking.block_binding, { prefix_mismatch_behavior: "error" });
 });
 
 // Where each outgoing cache breakpoint sits, in Anthropic's evaluation order (tools, system, messages),
