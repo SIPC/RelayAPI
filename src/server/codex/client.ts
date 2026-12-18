@@ -1,11 +1,12 @@
 import "server-only";
 
 import { withAccountQuotaHeaders } from "@/src/server/http/accountQuota";
+import { HttpError } from "@/src/server/http/errors";
 
 import crypto from "node:crypto";
 import { serverConfig } from "@/src/server/config/env";
 import { parseCodexSseFrames } from "@/src/server/codex/sse";
-import { codexWebSocketResponse } from "@/src/server/codex/websocket";
+import type { CodexSocket } from "@/src/server/codex/websocket";
 import { proxiedFetch } from "@/src/server/net/proxy";
 import {
   ensureFreshCredential,
@@ -97,7 +98,7 @@ export async function codexFetch(
     sourceHeaders: Headers;
     channel: ChannelRecord;
     promptCacheKey?: string | null;
-    transport?: "http" | "websocket";
+    socket?: CodexSocket;
     timing?: StageTimer;
   },
 ) {
@@ -116,9 +117,12 @@ export async function codexFetch(
     input.sourceHeaders.get("session_id") || input.sourceHeaders.get("session-id") || input.promptCacheKey,
   );
   const useWebSocket =
-    input.transport === "websocket" &&
+    input.socket &&
     credential.upstreamTransport === "websocket" &&
     upstreamPath === "/responses";
+  if (input.socket && !useWebSocket && (payload.previous_response_id || payload.generate === false)) {
+    throw new HttpError(426, "websocket_unavailable", "Send full input over HTTP");
+  }
   const preparePayload = () => directImages
     ? structuredClone(payload)
     : prepareCodexPayloadForUpstream(payload, {
@@ -126,7 +130,8 @@ export async function codexFetch(
         promptCacheKey,
         planType: credential.planType,
         transport: useWebSocket ? "websocket" : "http",
-        responsesLite: input.sourceHeaders.get("x-openai-internal-codex-responses-lite") === "true",
+        responsesLite: input.sourceHeaders.get("x-openai-internal-codex-responses-lite")?.toLowerCase() === "true",
+        compact: upstreamPath === "/responses/compact",
       });
   const upstreamPayload = input.timing
     ? input.timing.time("prepare_upstream_payload", "构造上游 Payload", preparePayload)
@@ -146,59 +151,34 @@ export async function codexFetch(
     const tier = stringValue(upstreamPayload.service_tier);
     headers["X-Codex-Routing-Hint"] = `model=${upstreamPayload.model}${tier ? `;tier=${tier}` : ""}`;
   }
-  if (useWebSocket) {
-    const response = await codexWebSocketResponse({
+  if (useWebSocket && input.socket) {
+    const beta = input.sourceHeaders.get("openai-beta");
+    const wsHeaders: Record<string, string> = { ...headers, "OpenAI-Beta": beta?.includes("responses_websockets=") ? beta : "responses_websockets=2026-02-06" };
+    delete wsHeaders["Content-Type"];
+    if (promptCacheKey) {
+      wsHeaders.conversation_id = promptCacheKey;
+      if (!input.sourceHeaders.has("session-id")) {
+        delete wsHeaders["Session-Id"];
+        wsHeaders.session_id = promptCacheKey;
+      }
+    }
+    const response = await input.socket.request({
       httpUrl: url,
-      headers,
+      headers: wsHeaders,
       payload: upstreamPayload,
       proxy,
-      timeoutMs: serverConfig.requestTimeoutMs,
+      channelId: input.channel.id,
+      credentialId: credential.id,
+      timeoutMs: serverConfig.streamRequestTimeoutMs,
     });
-    if (response.status === 426) {
-      const fallbackResponse =
-        (await input.timing?.timeAsync("upstream_fetch", "上游 Fetch", () =>
-          proxiedFetch(
-            url,
-            {
-              method: "POST",
-              headers,
-              body: JSON.stringify(upstreamPayload),
-              signal: AbortSignal.timeout(
-                input.stream
-                  ? serverConfig.streamRequestTimeoutMs
-                  : serverConfig.requestTimeoutMs,
-              ),
-            },
-            proxy,
-          ),
-        )) ??
-        (await proxiedFetch(
-          url,
-          {
-            method: "POST",
-            headers,
-            body: JSON.stringify(upstreamPayload),
-            signal: AbortSignal.timeout(
-              input.stream
-                ? serverConfig.streamRequestTimeoutMs
-                : serverConfig.requestTimeoutMs,
-            ),
-          },
-          proxy,
-        ));
+    if (response.status !== 426 || upstreamPayload.previous_response_id || upstreamPayload.generate === false) {
       return {
-        response: withAccountQuotaHeaders(fallbackResponse, "codex", credential.id),
+        response: withAccountQuotaHeaders(response, "codex", credential.id),
         credential,
         upstreamPayload,
-        upstreamRequestHeaders: headers,
+        upstreamRequestHeaders: wsHeaders,
       };
     }
-    return {
-      response: withAccountQuotaHeaders(response, "codex", credential.id),
-      credential,
-      upstreamPayload,
-      upstreamRequestHeaders: headers,
-    };
   }
   const response =
     (await input.timing?.timeAsync("upstream_fetch", "上游 Fetch", () =>
@@ -247,7 +227,6 @@ export async function codexJson(
     sourceHeaders: Headers;
     channel: ChannelRecord;
     promptCacheKey?: string | null;
-    transport?: "http" | "websocket";
     timing?: StageTimer;
   },
 ) {
@@ -290,7 +269,7 @@ function buildCodexHeaders(
     Authorization: `Bearer ${credential.tokens.access_token}`,
     Accept: input.stream ? "text/event-stream" : "application/json",
     "User-Agent": userAgent,
-    Originator: serverConfig.codexOriginator,
+    Originator: input.sourceHeaders.get("originator") || serverConfig.codexOriginator,
   };
   for (const name of [
     "version",
@@ -299,6 +278,8 @@ function buildCodexHeaders(
     "x-client-request-id",
     "x-codex-window-id",
     "thread-id",
+    "x-codex-exclude",
+    "x-codex-exclude-stream-fields",
     "x-openai-internal-codex-responses-lite",
     "x-codex-beta-features",
     "x-responsesapi-include-timing-metrics",
@@ -340,6 +321,7 @@ export function prepareCodexPayloadForUpstream(
     planType?: string | null;
     transport?: "http" | "websocket";
     responsesLite?: boolean;
+    compact?: boolean;
   } = {},
 ): Record<string, unknown> {
   if (!isRecord(payload)) {
@@ -361,16 +343,44 @@ export function prepareCodexPayloadForUpstream(
     upstreamPayload.model = upstreamPayload.model.trim().replace(/^openai\//i, "");
   }
   applyModelThinkingSuffix(upstreamPayload);
+  const metadata = recordValue(upstreamPayload.client_metadata);
+  const lite = options.responsesLite || String(metadata?.ws_request_header_x_openai_internal_codex_responses_lite).toLowerCase() === "true";
   normalizeRawCodexPayloadForUpstream(upstreamPayload, {
     preservePreviousResponseId: options.transport === "websocket",
+    native: lite,
   });
   normalizeCodexBuiltinTools(upstreamPayload);
-  if (options.responsesLite) upstreamPayload.parallel_tool_calls = false;
-  else ensureImageGenerationTool(upstreamPayload, { planType: options.planType });
-  if (!options.responsesLite && (!Array.isArray(upstreamPayload.tools) || upstreamPayload.tools.length === 0)) {
+  if (options.compact) return upstreamPayload;
+  const items = Array.isArray(upstreamPayload.input) ? upstreamPayload.input : [];
+  const tools = Array.isArray(upstreamPayload.tools) ? upstreamPayload.tools : [];
+  if (items.some(item => item?.type === "web_search_call") && !tools.some(tool => tool?.type === "web_search")) {
+    if (lite) upstreamPayload.input = items.filter(item => item?.type !== "web_search_call");
+    else upstreamPayload.tools = [...tools, { type: "web_search" }];
+  }
+  const liteModel = /^(?:gpt-6|gpt-5\.6-(?:sol|terra|luna)$|gpt-daybreak-(?:blue|red)-latest$|codex-auto-review$)/i.test(stringValue(upstreamPayload.model));
+  const reasoning = recordValue(upstreamPayload.reasoning)?.effort ||
+    items.some(item => item?.type === "configuration_update" && item.reasoning?.effort);
+  if (lite || liteModel) {
+    const declared = tools.concat(items.flatMap(item => item?.type === "additional_tools" && Array.isArray(item.tools) ? item.tools : []));
+    if (forcesImageGeneration(declared, upstreamPayload.tool_choice)) {
+      throw new HttpError(400, "unsupported_image_tool", "Use /v1/images/generations or /v1/images/edits for forced image generation on Responses Lite");
+    }
+  }
+  if (lite) upstreamPayload.parallel_tool_calls = false;
+  else if (!(liteModel && reasoning)) ensureImageGenerationTool(upstreamPayload, { planType: options.planType });
+  if (!lite && (!Array.isArray(upstreamPayload.tools) || upstreamPayload.tools.length === 0)) {
     delete upstreamPayload.parallel_tool_calls;
   }
   return upstreamPayload;
+}
+
+function forcesImageGeneration(tools: unknown[], choice: unknown) {
+  const image = (tool: unknown) => isRecord(tool) && tool.type === "image_generation";
+  if (!tools.some(image)) return false;
+  if (!isRecord(choice)) return choice === "required" && tools.every(image);
+  if (choice.type === "image_generation") return true;
+  return choice.type === "allowed_tools" && choice.mode === "required" &&
+    Array.isArray(choice.tools) && choice.tools.length > 0 && choice.tools.every(image);
 }
 
 export function applyModelThinkingSuffix(payload: unknown) {
@@ -479,7 +489,6 @@ export function normalizeResponsesPayload(
   const payload = cloneJsonObject(inputPayload);
   payload.model =
     payload.model || input.defaultModel || serverConfig.codexDefaultModel;
-  payload.instructions = payload.instructions ?? "";
   payload.stream = Boolean(input.stream);
   payload.store = false;
   payload.parallel_tool_calls = payload.parallel_tool_calls !== false;
@@ -516,7 +525,6 @@ export function normalizeRawCodexResponsesPayload(inputPayload: unknown) {
   payload.store = false;
   payload.parallel_tool_calls = payload.parallel_tool_calls !== false;
   payload.include = codexRequiredInclude(payload.include);
-  normalizeRawCodexPayloadForUpstream(payload);
   return payload;
 }
 
@@ -1160,9 +1168,9 @@ function isFastServiceTierPlan(planType: string) {
 
 function normalizeRawCodexPayloadForUpstream(
   payload: Record<string, unknown>,
-  options: { preservePreviousResponseId?: boolean } = {},
+  options: { preservePreviousResponseId?: boolean; native?: boolean } = {},
 ) {
-  if (payload.instructions === undefined || payload.instructions === null) {
+  if (!options.native && (payload.instructions === undefined || payload.instructions === null)) {
     payload.instructions = "";
   }
 

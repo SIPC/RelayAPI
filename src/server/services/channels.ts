@@ -247,11 +247,13 @@ export function selectChannel(input: {
   provider?: "codex";
   model: string;
   apiKey: RelayApiKeyContext;
+  connection?: { channelId: string; credentialId: string };
 }): { channel: ChannelRecord; credential: CodexCredentialWithTokens };
 export function selectChannel(input: {
   provider?: ChannelProvider;
   model: string;
   apiKey: RelayApiKeyContext;
+  connection?: { channelId: string; credentialId: string };
 }) {
   // This legacy entry point intentionally remains OAuth-only, including raw Codex requests.
   const provider = input.provider === "claude" ? "claude" : "codex";
@@ -270,25 +272,22 @@ export function selectChannel(input: {
   }
 
   const channels = listChannelRecords().filter(
-    (channel) => channel.provider === provider,
+    (channel) => channel.provider === provider && (provider !== "codex" || supportsOperation(channel, "responses")),
   );
   const credentialIds = channels.flatMap((channel) => channel.credentialIds);
   const credentialsById = credentialRoutingMap(provider, credentialIds);
   const now = Date.now();
   const floor = quotaFloorFilter(model, now);
   const candidates = channels.flatMap((channel) => {
+    if (input.connection && channel.id !== input.connection.channelId) return [];
     if (
       !isChannelAvailable(channel, input.apiKey, model, modelCandidates, now)
     ) {
       return [];
     }
-    const credential = selectCredentialForChannel(
-      channel,
-      credentialsById,
-      now,
-      model,
-      floor,
-    );
+    const credential = input.connection
+      ? availableCredentialsForChannel(channel, credentialsById, now, floor).find(c => c.id === input.connection?.credentialId)
+      : selectCredentialForChannel(channel, credentialsById, now, model, floor);
     if (!credential) {
       return [];
     }
@@ -297,6 +296,7 @@ export function selectChannel(input: {
   });
 
   if (candidates.length === 0) {
+    if (input.connection) throw new HttpError(409, "previous_response_not_found", "Resend full input on a new turn");
     throw floor.skipped.size ? quotaFloorError(floor.percent)
       : new HttpError(
         503,

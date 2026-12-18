@@ -1,308 +1,112 @@
 import "server-only";
 
-import { createRequire } from "node:module";
-import type { IncomingMessage } from "node:http";
+import { createHash, randomUUID } from "node:crypto";
+import { WebSocket, type RawData } from "ws";
 import { SocksProxyAgent } from "socks-proxy-agent";
+import { HttpError } from "@/src/server/http/errors";
 import type { CredentialProxyConfig } from "@/src/shared/types/entities";
 
-const require = createRequire(import.meta.url);
-const WebSocket = require("next/dist/compiled/ws") as WebSocketConstructor;
+// A parent response is valid only on the upstream connection that completed it.
+// The object is owned by one downstream socket, never pooled across API keys.
+export class CodexSocket {
+  private ws?: WebSocket;
+  private scope = "";
+  private stopped = false;
+  readonly fallbackKey = randomUUID();
+  lastId = "";
+  cacheKey = "";
+  instructionsDigest?: string;
+  channelId = "";
+  credentialId = "";
 
-const CODEX_RESPONSES_WEBSOCKET_BETA = "responses_websockets=2026-02-06";
-const CODEX_RESPONSES_WEBSOCKET_HANDSHAKE_MS = 30_000;
-
-type WebSocketConstructor = new (
-  url: string,
-  options?: {
-    headers?: Record<string, string>;
-    agent?: unknown;
-    handshakeTimeout?: number;
-    perMessageDeflate?: boolean;
-  },
-) => WebSocketClient;
-
-type WebSocketClient = {
-  send(data: string, callback?: (error?: Error) => void): void;
-  close(code?: number, reason?: string): void;
-  terminate(): void;
-  on(event: "open", listener: () => void): WebSocketClient;
-  on(event: "message", listener: (data: WebSocketData) => void): WebSocketClient;
-  on(event: "error", listener: (error: Error) => void): WebSocketClient;
-  on(event: "close", listener: () => void): WebSocketClient;
-  on(
-    event: "unexpected-response",
-    listener: (request: unknown, response: IncomingMessage) => void,
-  ): WebSocketClient;
-};
-
-type WebSocketData =
-  | string
-  | Buffer
-  | ArrayBuffer
-  | Buffer[]
-  | ArrayBufferView;
-
-export async function codexWebSocketResponse(input: {
-  httpUrl: string;
-  headers: HeadersInit;
-  payload: Record<string, unknown>;
-  proxy?: CredentialProxyConfig | null;
-  timeoutMs?: number;
-}) {
-  const wsUrl = codexWebSocketUrl(input.httpUrl);
-  const headers = codexWebSocketHeaders(input.headers);
-  const agent = input.proxy?.enabled
-    ? new SocksProxyAgent(proxyUrl(input.proxy))
-    : undefined;
-  const ws = new WebSocket(wsUrl, {
-    headers,
-    agent,
-    handshakeTimeout: CODEX_RESPONSES_WEBSOCKET_HANDSHAKE_MS,
-    perMessageDeflate: true,
-  });
-
-  const payload = JSON.stringify(codexWebSocketRequestPayload(input.payload));
-  const encoder = new TextEncoder();
-  let opened: true | Response;
-  try {
-    opened = await waitForOpenOrRejection(ws, input.timeoutMs);
-  } catch (error) {
-    agent?.destroy();
-    throw error;
-  }
-  if (opened instanceof Response) {
-    agent?.destroy();
-    return opened;
+  close() {
+    this.stopped = true;
+    this.ws?.terminate();
   }
 
-  let closed = false;
-  let cleaned = false;
-  function cleanup() {
-    if (cleaned) {
-      return;
+  async request(input: {
+    httpUrl: string;
+    headers: Record<string, string>;
+    payload: Record<string, unknown>;
+    proxy?: CredentialProxyConfig | null;
+    timeoutMs: number;
+    channelId: string;
+    credentialId: string;
+  }) {
+    if (this.stopped) throw new HttpError(499, "closed", "Client disconnected");
+    const { payload, proxy, headers } = input;
+    const scope = createHash("sha256").update(JSON.stringify([input.httpUrl, input.channelId, input.credentialId, payload.model,
+      payload.prompt_cache_key, payload.service_tier, headers.Authorization, proxy])).digest("hex");
+    if (this.scope !== scope || this.ws?.readyState !== WebSocket.OPEN) {
+      this.ws?.terminate();
+      this.ws = undefined;
+      this.lastId = "";
     }
-    cleaned = true;
-    agent?.destroy();
-  }
-  const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      ws.on("message", (data) => {
-        if (closed) {
-          return;
-        }
-        const text = webSocketDataToText(data).trim();
-        if (!text) {
-          return;
-        }
-        const normalized = normalizeCodexWebSocketEvent(text);
-        controller.enqueue(encoder.encode(`data: ${normalized}\n\n`));
-        const type = eventType(normalized);
-        if (type === "response.completed" || type === "error") {
-          closed = true;
-          controller.close();
+    if (payload.previous_response_id && payload.previous_response_id !== this.lastId) {
+      throw new HttpError(409, "previous_response_not_found", "Resend full input on a new turn");
+    }
+    this.lastId = "";
+    if (!this.ws) {
+      const url = new URL(input.httpUrl);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      const agent = proxy?.enabled ? new SocksProxyAgent(proxyUrl(proxy)) : undefined;
+      const ws = new WebSocket(url, { headers, agent, handshakeTimeout: 30000, perMessageDeflate: true });
+      this.ws = ws;
+      this.scope = scope;
+      this.cacheKey = String(payload.prompt_cache_key || "");
+      this.channelId = input.channelId;
+      this.credentialId = input.credentialId;
+      ws.once("close", () => agent?.destroy());
+      const rejection = await new Promise<Response | null>((resolve, reject) => {
+        ws.once("open", () => resolve(null));
+        ws.on("error", reject);
+        ws.once("unexpected-response", (_, response) => {
+          const status = response.statusCode || 502;
+          const result = new Headers();
+          for (const [key, value] of Object.entries(response.headers)) {
+            if (typeof value === "string" && /^(x-codex-|retry-after)/i.test(key)) result.set(key, value);
+          }
+          resolve(new Response(null, { status: status >= 400 ? status : 502, headers: result }));
+          response.destroy();
+          ws.terminate();
+        });
+      });
+      if (rejection) return rejection;
+    }
+    const ws = this.ws;
+    const body = new ReadableStream<Uint8Array>({
+      start: controller => {
+        const timer = setTimeout(() => fail(new Error("Codex stream timed out")), input.timeoutMs);
+        const cleanup = () => {
+          clearTimeout(timer);
+          ws.off("message", receive).off("error", fail).off("close", disconnected);
+        };
+        const fail = (error: Error) => {
           cleanup();
-          ws.close();
-        }
-      });
-      ws.on("error", (error) => {
-        if (closed) {
-          return;
-        }
-        closed = true;
-        cleanup();
-        controller.error(error);
-      });
-      ws.on("close", () => {
-        cleanup();
-        if (closed) {
-          return;
-        }
-        closed = true;
-        controller.close();
-      });
-      ws.send(payload, (error) => {
-        if (!error || closed) {
-          return;
-        }
-        closed = true;
-        cleanup();
-        controller.error(error);
-        ws.terminate();
-      });
-    },
-    cancel() {
-      closed = true;
-      cleanup();
-      ws.close();
-    },
-  });
-
-  return new Response(body, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    },
-  });
-}
-
-function waitForOpenOrRejection(
-  ws: WebSocketClient,
-  timeoutMs = CODEX_RESPONSES_WEBSOCKET_HANDSHAKE_MS,
-) {
-  return new Promise<true | Response>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      ws.terminate();
-      reject(new Error("Codex websocket handshake timed out"));
-    }, timeoutMs);
-    let settled = false;
-
-    function settle(value: true | Response) {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      resolve(value);
-    }
-
-    ws.on("open", () => settle(true));
-    ws.on("error", (error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      reject(error);
+          controller.error(error);
+          ws.terminate();
+        };
+        const disconnected = () => fail(new Error("Codex closed before completion"));
+        const receive = (data: RawData) => {
+          let event;
+          try { event = JSON.parse(data.toString()); }
+          catch { return fail(new Error("Invalid Codex event")); }
+          if (!event?.type) return fail(new Error("Missing Codex event type"));
+          if (event.type === "response.done") event.type = "response.completed";
+          controller.enqueue(Buffer.from(`data: ${JSON.stringify(event)}\n\n`));
+          if (["response.completed", "response.failed", "response.incomplete", "error"].includes(event.type)) {
+            if (event.type === "response.completed") this.lastId = event.response?.id || "";
+            cleanup();
+            controller.close();
+          }
+        };
+        ws.on("message", receive).once("error", fail).once("close", disconnected);
+        ws.send(JSON.stringify({ ...payload, type: "response.create" }));
+      },
+      cancel: () => this.close(),
     });
-    ws.on("unexpected-response", async (_request, response) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      const body = await incomingMessageText(response);
-      resolve(
-        new Response(body, {
-          status: response.statusCode || 502,
-          statusText: response.statusMessage,
-          headers: incomingMessageHeaders(response),
-        }),
-      );
-    });
-  });
-}
-
-function codexWebSocketUrl(httpUrl: string) {
-  const url = new URL(httpUrl);
-  if (url.protocol === "https:") {
-    url.protocol = "wss:";
-  } else if (url.protocol === "http:") {
-    url.protocol = "ws:";
-  } else {
-    throw new Error(`Unsupported Codex websocket URL scheme: ${url.protocol}`);
+    return new Response(body, { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
   }
-  return url.toString();
-}
-
-function codexWebSocketHeaders(headers: HeadersInit) {
-  const out: Record<string, string> = {};
-  new Headers(headers).forEach((value, key) => {
-    if (key.toLowerCase() === "content-type") {
-      return;
-    }
-    out[key] = value;
-  });
-  out["OpenAI-Beta"] = betaHeaderWithResponsesWebSockets(out["OpenAI-Beta"]);
-  return out;
-}
-
-function betaHeaderWithResponsesWebSockets(value: string | undefined) {
-  const trimmed = String(value || "").trim();
-  if (!trimmed) {
-    return CODEX_RESPONSES_WEBSOCKET_BETA;
-  }
-  if (trimmed.includes("responses_websockets=")) {
-    return trimmed;
-  }
-  return `${trimmed},${CODEX_RESPONSES_WEBSOCKET_BETA}`;
-}
-
-function codexWebSocketRequestPayload(payload: Record<string, unknown>) {
-  return {
-    ...structuredClone(payload),
-    type: "response.create",
-  };
-}
-
-function normalizeCodexWebSocketEvent(text: string) {
-  try {
-    const event = JSON.parse(text) as Record<string, unknown>;
-    if (event.type === "response.done") {
-      event.type = "response.completed";
-      return JSON.stringify(event);
-    }
-  } catch {
-    return text;
-  }
-  return text;
-}
-
-function eventType(text: string) {
-  try {
-    const event = JSON.parse(text) as { type?: unknown };
-    return typeof event.type === "string" ? event.type : "";
-  } catch {
-    return "";
-  }
-}
-
-function webSocketDataToText(data: WebSocketData) {
-  if (typeof data === "string") {
-    return data;
-  }
-  if (Buffer.isBuffer(data)) {
-    return data.toString("utf8");
-  }
-  if (Array.isArray(data)) {
-    return Buffer.concat(data).toString("utf8");
-  }
-  if (data instanceof ArrayBuffer) {
-    return Buffer.from(data).toString("utf8");
-  }
-  if (ArrayBuffer.isView(data)) {
-    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString(
-      "utf8",
-    );
-  }
-  return "";
-}
-
-function incomingMessageHeaders(response: IncomingMessage) {
-  const headers = new Headers();
-  for (const [key, value] of Object.entries(response.headers)) {
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        headers.append(key, item);
-      }
-    } else if (value !== undefined) {
-      headers.set(key, String(value));
-    }
-  }
-  return headers;
-}
-
-function incomingMessageText(response: IncomingMessage) {
-  return new Promise<string>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    response.on("data", (chunk: Buffer | string) => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    });
-    response.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    response.once("error", reject);
-  });
 }
 
 function proxyUrl(proxy: CredentialProxyConfig) {

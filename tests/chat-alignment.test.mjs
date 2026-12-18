@@ -38,6 +38,7 @@ function cacheControls(value, result = []) {
 for (const protocol of ["chat", "responses"]) {
   test("OAI " + protocol + ": preserve explicit parallel=false, cache key and ultrafast", () => {
     const input = { model: "gpt-6.1-sol", messages: [{ role: "user", content: "Hi" }], input: "Hi",
+      tools: [{ type: "web_search" }],
       parallel_tool_calls: false, prompt_cache_key: "caller-cache", service_tier: "ultrafast" };
     const converted = protocol === "chat" ? codex.chatCompletionsToCodex(input, { stream: true }).payload
       : codex.normalizeResponsesPayload(input, { stream: true });
@@ -51,6 +52,24 @@ for (const protocol of ["chat", "responses"]) {
     assert.equal(payload.store, false);
   });
 }
+test("Codex distinguishes Lite wire format from a Lite-capable model with reasoning", () => {
+  const model = "gpt-6.3-astra";
+  const input = [{ type: "web_search_call" }, { type: "message", role: "user", content: "Hi" }];
+  const prepare = fields => codex.prepareCodexPayloadForUpstream({ model, ...fields }, { planType: "plus" });
+  const lite = prepare({ input, client_metadata: { ws_request_header_x_openai_internal_codex_responses_lite: "true" } });
+  assert.deepEqual(lite.input, input.slice(1));
+  assert.equal(lite.instructions, undefined);
+  assert.equal(lite.tools, undefined);
+  assert.equal(lite.parallel_tool_calls, false);
+  const standard = prepare({ input, reasoning: { effort: "medium" } });
+  assert.deepEqual(standard.input, input);
+  assert.deepEqual(standard.tools, [{ type: "web_search" }]);
+  const chat = prepare({ reasoning: { effort: "medium" }, parallel_tool_calls: false });
+  assert.equal(chat.tools, undefined);
+  assert.equal(chat.parallel_tool_calls, undefined);
+  assert.equal(prepare({}).tools[0].type, "image_generation");
+  assert.throws(() => prepare({ tools: [{ type: "image_generation" }], tool_choice: "required" }), { status: 400 });
+});
 test("OAI defaults do not request summaries; explicit effort and visibility are honored", () => {
   const build = (fields) => codex.chatCompletionsToCodex({
     model: "gpt-6.1-sol", messages: [{ role: "user", content: "Hi" }], ...fields,

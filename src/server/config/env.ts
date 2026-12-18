@@ -98,7 +98,7 @@ function resolveGlobalProxy(): CredentialProxyConfig | null {
 }
 
 const DEFAULT_CODEX_USER_AGENT =
-  "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)";
+  "codex-tui/0.179.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.179.0)";
 const codexUserAgentFromEnv = process.env.CODEX_USER_AGENT?.trim() || "";
 const codexUserAgentSource: "environment" | "default" = codexUserAgentFromEnv
   ? "environment"

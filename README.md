@@ -29,16 +29,19 @@ RelayAPI 是一个基于 Next.js App Router 的分层中继服务，用于管理
 
 ## 普通对话
 
-普通 OAuth 对话请求以 CPA `8289ec4c` 的默认逻辑为对照：
+Codex OAuth 的会话和工具处理以 CPA `4bcc50d` 为对照，Claude OAuth 以 `8289ec4c` 为对照：
 
 - `POST /v1/chat/completions`、`POST /v1/responses`：支持 Codex 和 Claude 模型；普通 HTTP 请求使用 HTTP 上游，按调用方选择返回 JSON 或 SSE，省略 `stream` 时返回 JSON。
 - `POST /v1/messages`、`POST /v1/messages/count_tokens`：提供原生 Claude Messages 和 token 计数接口，支持 Bearer 或 `x-api-key` 形式的 Relay API Key。Claude Code 也可直接使用 Codex 模型：与 CPA 一致，Messages 转换为 Codex Responses（system 转 developer 消息，长工具名和调用 ID 缩短后在响应中还原，thinking 预算映射为 reasoning effort，只回放 Codex 签发的 reasoning 签名，同一 Claude Code 会话复用一个 prompt cache），token 计数用 o200k 分词器在本地计算。Codex 渠道开启 Responses 能力即可承载这两个接口。
-- Codex 保留显式 `parallel_tool_calls`、`prompt_cache_key`、`service_tier`；支持 `fast` 转 `priority` 和 `ultrafast`，路由提示头与最终请求体一致。Chat 未指定思考摘要时不默认请求摘要。省略模型时默认使用 `gpt-6.1-sol`，环境变量 `CODEX_DEFAULT_MODEL` 可覆盖。
+- Codex 优先使用显式 `prompt_cache_key` 或会话标识。缺少标识时，按 Relay Key、协议、开头的系统指令和首条用户输入推导缓存键。相同开头的独立会话请传不同的 `Session-Id`。Messages 缺失 Codex 推理签名时，仅在调用方、凭据、模型、会话、历史前缀和回复或工具调用匹配时回放，进程内最多保留 1 小时。
+- Responses 支持 CLI 的 zstd 压缩请求。需要复用指令时，携带固定的 `Session-Id`，首次设置 `client_metadata.cpa_session_instructions` 为 `start` 并提供 `instructions`，后续设置为 `reuse`。基线最多 32 KiB，按 Relay Key 和会话隔离，进程内保留 24 小时，最多 512 个会话。重启、过期或淘汰后需重新发送完整上下文。
+- `/v1/responses` 和 `/backend-api/codex/responses` 支持 Codex OAuth WebSocket。反向代理需转发 Upgrade，Next.js 将升级请求转给进程内监听的 `127.0.0.1:30881`，无需对外开放此端口。上游凭据设为 WebSocket 才能增量续接；`previous_response_id` 只接受同一连接刚完成的响应。连接或凭据失效时请携带完整历史重试。普通 POST 和独立图片接口仍使用 HTTP。
+- Codex 在有工具时保留显式 `parallel_tool_calls`，Lite 协议固定为 `false`。GPT-6 等支持 Lite 的模型开启推理时不自动添加图片工具。保留 `service_tier`，支持 `fast` 转 `priority` 和 `ultrafast`。省略模型时默认使用 `gpt-6.1-sol`，环境变量 `CODEX_DEFAULT_MODEL` 可覆盖。
 - Claude OAuth 保留调用方系统提示原文，并按模型选择系统提示的位置、思考等级或预算；设备标识持久化到凭据，对话标识在请求体和请求头中保持一致。
 - Claude OAuth 请求支持 `anthropic/` 前缀及 Opus / Sonnet / Haiku 的点分版本号，例如 `anthropic/claude-opus-5-5`、`anthropic/claude-opus-5.5` 均发送为 `claude-opus-5-5`，也可附加 `(1m)`、`(high)` 等现有后缀。渠道和 Relay Key 白名单推荐配置规范名 `claude-opus-5-5`；别名不绕过授权。API Key 渠道仍使用配置中的精确模型名，不自动去前缀或改版本号。
 - Claude 普通转换请求采用最近可缓存消息的断点；订阅主线程用 1h TTL，账号处于额外付费用量（overage，由最近一次响应的 `anthropic-ratelimit-unified-*` 头判断，未知按非 overage）时与 Claude Code 一样退回 5m，调用方显式写的 TTL 保留；探测、标题助手与子代理（agent 头、parent_session_id 或 cc_is_subagent 标记）保持默认 5m 池，缓存写入从 2x 降到 1.25x。显式缓存模式保留调用方设置；只有 payload 真正带 1h 断点时才声明 `extended-cache-ttl-2025-04-11`。通过原生客户端识别后保留其系统提示和缓存布局，并重绑定所选上游凭据的账户和设备身份；识别接受 `x-app: cli` 与 `cli-bg`，UA 去掉 `(external, …)` 后缀仍视为 CLI，其余入口标签可用 `CLAUDE_NATIVE_ENTRYPOINTS` 放行。
 - 会话与账号的绑定不再跟随缓存 TTL：默认至少 `CLAUDE_SESSION_AFFINITY_TTL_MS`（默认 1 小时，按成功请求滑动续期）。此前 5m 断点会在停顿五分钟后把会话挪到别的账号，整段上下文重新冷写。
-- 默认客户端标识：Codex 与 CPA 一致（`codex-tui/0.154.0`）；Claude Code 取官方 `2.1.332`（UA、`cc_version`、stainless 包 `0.128.0`，CPA 内置的是 `2.1.321`），运行时版本 `v26.3.0` 未能从官方二进制静态核实，仍保持原值。已有凭据、数据库设置或环境变量中的自定义 User-Agent 仍优先。
+- 默认客户端标识：Codex 取官方 CLI 版本 `codex-tui/0.179.0`；Claude Code 取官方 `2.1.332`（UA、`cc_version`、stainless 包 `0.128.0`，CPA 内置的是 `2.1.321`），运行时版本 `v26.3.0` 未能从官方二进制静态核实，仍保持原值。已有凭据、数据库设置或环境变量中的自定义 User-Agent 仍优先。
 
 回归验证使用临时数据库、合成凭据和本机模拟上游：`pnpm test`。实际账号可用性需要部署后验证。
 
@@ -199,7 +202,7 @@ WEB_ACCESS_KEY=relay_web_...
 生效优先级：凭据覆盖值 → 管理台全局设置 → `CODEX_USER_AGENT` 环境变量 → 内置默认值。
 
 ```env
-CODEX_USER_AGENT="codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
+CODEX_USER_AGENT="codex-tui/0.179.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.179.0)"
 ```
 
 清除管理台全局设置后，会回退到环境变量或内置默认值；清除凭据覆盖后，会使用当前全局 User-Agent。

@@ -8,6 +8,8 @@ import { randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
 import { after, test } from "node:test";
 import { Worker } from "node:worker_threads";
+import { zstdCompressSync } from "node:zlib";
+import { WebSocket, WebSocketServer } from "ws";
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-chat-route-"));
 process.env.DATA_DIR = dataDir;
@@ -84,6 +86,7 @@ const upstream = http.createServer(async (req, res) => {
     const response = { id: "resp-test", object: "response", model: payload.model,
       output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "你好" }] }],
       usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } };
+    if (mode === "replay") response.output.unshift({ type: "reasoning", encrypted_content: "gAAAA-synthetic", summary: [] });
     const events = [
       { type: "response.created", response: { ...response, output: [] } },
       { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "你好" },
@@ -302,11 +305,111 @@ test("Codex accepts openai/ model prefixes without bypassing model authorization
   assert.equal(calls.length, before);
 });
 
+test("Chat cache key follows the first user input, not the latest turn or the whole API key", async () => {
+  mode = "normal";
+  const { key, model } = setup("codex", "gpt-6.3-astra");
+  const send = async (first, extra = [], headers = {}) => {
+    const messages = [{ role: "user", content: first }, ...extra];
+    const response = await handleChatCompletions(request(key, { model, messages }, "/v1/chat/completions", headers));
+    assert.equal(response.status, 200);
+    const call = calls.at(-1);
+    assert.equal(call.payload.tools, undefined);
+    assert.equal(call.headers["session-id"], call.payload.prompt_cache_key);
+    return call.payload.prompt_cache_key;
+  };
+  const first = await send("one");
+  assert.ok(first);
+  assert.equal(await send("one", [{ role: "assistant", content: "ok" }, { role: "user", content: "two" }]), first);
+  assert.notEqual(await send("two"), first);
+  assert.equal(await send("one", [], { "session-id": "explicit" }), "explicit");
+});
+
+test("Responses accepts CLI zstd, preserves Lite headers and scopes CPA instructions to one key", async () => {
+  mode = "normal";
+  const { channel, key, model } = setup("codex");
+  const other = createApiKey({ channelAllowlist: [channel.id], modelAllowlist: [model] });
+  const send = (caller, action, instructions) => handleResponses(new Request("http://relay.invalid/v1/responses", {
+    method: "POST", headers: { authorization: "Bearer " + caller.key, "content-encoding": "zstd", originator: "codex_exec",
+      "session-id": "sess", "x-codex-exclude": "a,b", "x-codex-exclude-stream-fields": "output", "x-openai-internal-codex-responses-lite": "true" },
+    body: zstdCompressSync(JSON.stringify({ model, input: "Hi", instructions, client_metadata: { cpa_session_instructions: action } })),
+  }));
+  assert.equal((await send(key, "start", "baseline")).status, 200);
+  assert.equal((await send(key, "reuse", "delta")).status, 200);
+  const { payload, headers } = calls.at(-1);
+  assert.equal(headers.originator, "codex_exec");
+  assert.equal(headers["x-codex-exclude"], "a,b");
+  assert.equal(headers["x-codex-exclude-stream-fields"], "output");
+  assert.equal(payload.client_metadata, undefined);
+  assert.equal(payload.instructions, "delta");
+  assert.equal(payload.input[0].content[0].text, "baseline");
+  assert.equal(payload.input.length, 2);
+  assert.equal((await send(other, "reuse")).status, 409);
+});
+
+for (const stream of [true, false]) test(`Messages recovers missing encrypted reasoning only on matching history, stream=${stream}`, async () => {
+  const { key, model, channel } = setup("codex");
+  const other = createApiKey({ channelAllowlist: [channel.id], modelAllowlist: [model] });
+  const send = async (messages, caller = key) => {
+    const response = await handleClaudeMessages(request(caller, { model, messages, stream, prompt_cache_key: "explicit", max_tokens: 100 }, "/v1/messages"));
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.equal(calls.at(-1).payload.prompt_cache_key, "explicit");
+    return calls.at(-1).payload.input.filter(i => i.type === "reasoning");
+  };
+  const user = { role: "user", content: "Hi" }, reply = { role: "assistant", content: "你好" };
+  mode = "replay";
+  await send([user]);
+  mode = "normal";
+  assert.deepEqual(await send([user, { ...reply, content: "different" }, user]), []);
+  assert.deepEqual(await send([{ ...user, content: "unrelated" }, reply, user]), []);
+  assert.deepEqual(await send([user, reply, user], other), []);
+  const signed = { role: "assistant", content: [{ type: "thinking", signature: "gAAAA-original" }, { type: "text", text: reply.content }] };
+  assert.deepEqual((await send([user, signed, user])).map(i => i.encrypted_content), ["gAAAA-original"]);
+  assert.deepEqual((await send([user, reply, user])).map(i => i.encrypted_content), ["gAAAA-synthetic"]);
+});
+
+test("Codex WebSocket reuses the same upstream and rejects stale response parents", { timeout: 10000 }, async t => {
+  const { startCodexUpgradeServer } = await import("../src/server/http/codexUpgrade.ts");
+  const { key, model } = setup("codex");
+  const gateway = await startCodexUpgradeServer(0);
+  const mock = new WebSocketServer({ server: upstream });
+  const turns = [];
+  let connections = 0;
+  mock.on("connection", ws => {
+    connections++;
+    ws.on("message", frame => {
+      turns.push(JSON.parse(frame.toString()));
+      ws.send(JSON.stringify({ type: "response.done", response: { id: `r${turns.length}`, output: [] } }));
+    });
+  });
+  const client = new WebSocket(`ws://127.0.0.1:${gateway.address().port}/v1/responses`, { headers: { authorization: `Bearer ${key.key}`, "session-id": "ws-test" } });
+  t.after(() => { client.terminate(); mock.close(); gateway.close(); });
+  await once(client, "open");
+  async function send(turn) {
+    client.send(JSON.stringify(turn));
+    return JSON.parse((await once(client, "message"))[0].toString());
+  }
+  assert.equal((await send({ type: "response.create", model, generate: false, input: [], instructions: "baseline",
+    client_metadata: { cpa_session_instructions: "start" } })).response.id, "r1");
+  assert.equal((await send({ type: "response.create", model, previous_response_id: "r1", input: ["next"] })).response.id, "r2");
+  assert.equal((await send({ type: "response.append", previous_response_id: "r1", input: [] })).status, 409);
+  assert.equal((await send({ type: "response.append", input: ["another"] })).response.id, "r3");
+  patchApiKey(key.id, { enabled: false });
+  assert.equal((await send({ type: "response.append", input: [] })).status, 403);
+  assert.equal(connections, 1);
+  assert.equal(turns.length, 3);
+  assert.equal(turns[0].input[0].content[0].text, "baseline");
+  assert.deepEqual(turns[1].input, ["next"]);
+  assert.equal(turns[1].previous_response_id, "r1");
+  assert.equal(turns[2].previous_response_id, "r2");
+});
+
 for (const protocol of ["chat", "responses"]) for (const stream of [false, true]) {
   test("OAI " + protocol + ", stream=" + stream + ": real HTTP request and parameter fidelity", async () => {
     mode = "normal";
     const { channel, key, model } = setup("codex");
     const payload = { model, stream, service_tier: "ultrafast", prompt_cache_key: "caller-cache", parallel_tool_calls: false };
+    payload.tools = [{ type: "web_search" }];
     if (protocol === "chat") payload.messages = [{ role: "user", content: "Hi" }];
     else payload.input = "Hi";
     const response = await (protocol === "chat" ? handleChatCompletions : handleResponses)(request(key, payload, "/v1/" + protocol, { "thread-id": "caller-thread" }));

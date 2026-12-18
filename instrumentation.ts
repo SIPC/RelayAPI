@@ -9,6 +9,8 @@ export async function register() {
     const { startClaudeCredentialRefreshScheduler } =
       await import("./src/server/services/claudeCredentialRefreshScheduler");
     const { startClaudeQuotaScheduler } = await import("./src/server/services/claudeQuota");
+    const { startCodexUpgradeServer } = await import("./src/server/http/codexUpgrade");
+    await startCodexUpgradeServer(30881);
     initializeWebAccessKey();
     startCodexCredentialRefreshScheduler();
     startClaudeCredentialRefreshScheduler();

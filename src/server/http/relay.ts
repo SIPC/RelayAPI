@@ -1,5 +1,7 @@
 import "server-only";
 
+import { promisify } from "node:util";
+import { zstdDecompress } from "node:zlib";
 import { countAntigravityTokens, sendAntigravity, type AntigravityOutcome } from "@/src/server/antigravity/client";
 import { claudeMessagesToResponses, responsesStreamToClaude, responsesToClaudeMessage } from "@/src/server/antigravity/messages";
 import { antigravityStandardModels, isAntigravityModelId } from "@/src/server/antigravity/protocol";
@@ -21,11 +23,12 @@ import {
   type CodexImagesRequest,
 } from "@/src/server/codex/images";
 import { CodexResponsesSseFramer } from "@/src/server/codex/sse";
+import { applySessionInstructions, codexSessionKey, reasoningReplay } from "@/src/server/codex/session";
+import type { CodexSocket } from "@/src/server/codex/websocket";
 import {
   chatCompletionsToCodex,
   codexFetch,
   codexJson,
-  codexPromptCacheKeyForApiKey,
   codexResponseToChatCompletion,
   copyUpstreamHeaders,
   extractUsageFromCodexResponse,
@@ -36,7 +39,7 @@ import {
   parseCodexSseResponse,
   restoreOriginalToolName,
 } from "@/src/server/codex/client";
-import { claudeCodePromptCacheKey, claudeMessagesToCodex, countCodexInputTokens } from "@/src/server/codex/messages";
+import { claudeMessagesToCodex, countCodexInputTokens } from "@/src/server/codex/messages";
 import { createOpenAIChatSseStream } from "@/src/server/codex/chatStream";
 import {
   chatCompletionsToClaude,
@@ -228,8 +231,11 @@ export async function handleOpenAIResponses(request: Request) {
     const payload = timing.time("normalize_payload", "规范化请求 Payload", () =>
       normalizeResponsesPayload(input!, { stream: true }),
     );
+    applySessionInstructions(payload, input, request.headers, apiKey.id);
+    const promptCacheKey = codexSessionKey(apiKey.id, request.headers, input, payload, "responses");
     if (stream) {
       return await forwardCodexStream({
+        promptCacheKey,
         request,
         startedAt,
         start,
@@ -249,7 +255,7 @@ export async function handleOpenAIResponses(request: Request) {
       stream: true,
       sourceHeaders: request.headers,
       channel,
-      promptCacheKey: null,
+      promptCacheKey,
       timing,
     });
     const raw = timing.time(
@@ -324,8 +330,9 @@ export async function handleOpenAIResponsesCompact(request: Request) {
   });
 }
 
-export async function handleRawCodexResponses(request: Request) {
+export async function handleRawCodexResponses(request: Request, socket?: CodexSocket) {
   return handleRawCodexProxy(request, {
+    socket,
     upstreamPath: "/responses",
     requestType: "codex.responses.raw",
     streamFromPayload: true,
@@ -444,7 +451,6 @@ async function handleImagesProxy(
       sourceHeaders: request.headers,
       channel,
       promptCacheKey: null,
-      transport: "http",
       timing,
     });
     if (!result.response.ok) {
@@ -576,7 +582,6 @@ async function forwardImagesStream(input: {
       sourceHeaders: input.request.headers,
       channel: input.channel,
       promptCacheKey: null,
-      transport: "http",
       timing: input.timing,
     });
   const headers = withStreamingHeaders(
@@ -747,14 +752,14 @@ export async function handleChatCompletions(request: Request) {
       "Chat 转换为 Codex Payload",
       () => chatCompletionsToCodex(input!, { stream: true }),
     );
+    const promptCacheKey = codexSessionKey(apiKey.id, request.headers, input, payload, "chat");
     if (stream) {
       const { response, credential, upstreamPayload, upstreamRequestHeaders } =
         await codexFetch("/responses", payload, {
           stream: true,
           sourceHeaders: request.headers,
           channel,
-          promptCacheKey: codexPromptCacheKeyForApiKey(apiKey),
-          transport: "http",
+          promptCacheKey,
           timing,
         });
       if (!response.ok) {
@@ -869,7 +874,7 @@ export async function handleChatCompletions(request: Request) {
       stream: true,
       sourceHeaders: request.headers,
       channel,
-      promptCacheKey: codexPromptCacheKeyForApiKey(apiKey),
+      promptCacheKey,
       timing,
     });
     if (!result.response.ok) {
@@ -1551,6 +1556,7 @@ async function handleClaudeResponsesWithContext(input: {
 async function handleRawCodexProxy(
   request: Request,
   input: {
+    socket?: CodexSocket;
     upstreamPath: "/responses" | "/responses/compact";
     requestType: string;
     streamFromPayload: boolean;
@@ -1581,11 +1587,22 @@ async function handleRawCodexProxy(
     const stream = input.streamFromPayload ? payload.stream !== false : false;
     const model = stringValue(payload.model) || serverConfig.codexDefaultModel;
     const selected = timing.time("select_channel", "选择通道", () =>
-      selectChannel({ model, apiKey: apiKey! }),
+      selectChannel({ model, apiKey: apiKey!, connection: payload.previous_response_id ? input.socket : undefined }),
     );
     channel = selected.channel;
+    const digest = applySessionInstructions(payload, rawPayload, request.headers, apiKey.id,
+      input.socket ? "websocket" : input.upstreamPath === "/responses/compact" ? "compact" : "http");
+    if (input.socket) {
+      if (payload.previous_response_id && digest !== input.socket.instructionsDigest) {
+        throw new HttpError(409, "previous_response_not_found", "Session instructions changed; resend full input");
+      }
+      input.socket.instructionsDigest = digest;
+    }
+    const promptCacheKey = codexSessionKey(apiKey.id, request.headers, rawPayload, payload, "responses") || input.socket?.fallbackKey;
     if (stream) {
       return await forwardCodexStream({
+        socket: input.socket,
+        promptCacheKey,
         request,
         startedAt,
         start,
@@ -1605,7 +1622,7 @@ async function handleRawCodexProxy(
       stream: false,
       sourceHeaders: request.headers,
       channel,
-      promptCacheKey: null,
+      promptCacheKey,
       timing,
     });
     const usage = timing.time("extract_usage", "提取 Token 用量", () =>
@@ -1689,6 +1706,8 @@ async function forwardCodexStream(input: {
   forwardedBody?: unknown;
   exposeUpstreamErrors?: boolean;
   promptCacheKey?: string | null;
+  socket?: CodexSocket;
+  replay?: ReturnType<typeof reasoningReplay>;
   timing?: StageTimer;
 }) {
   const model =
@@ -1699,7 +1718,7 @@ async function forwardCodexStream(input: {
       sourceHeaders: input.request.headers,
       channel: input.channel,
       promptCacheKey: input.promptCacheKey,
-      transport: "http",
+      socket: input.socket,
       timing: input.timing,
     });
   const headers = withStreamingHeaders(
@@ -1716,6 +1735,7 @@ async function forwardCodexStream(input: {
           () => response.text(),
         )
       : await response.text();
+    input.replay?.reject(errorText);
     recordChannelFailure(input.channel, {
       statusCode: response.status,
       message: errorText.slice(0, 500) || response.statusText,
@@ -1756,6 +1776,7 @@ async function forwardCodexStream(input: {
           input.timing,
         ),
         {
+          replay: input.replay,
           onCompleted: (usage) => {
             recordChannelSuccess(input.channel);
             appendSuccessLog({
@@ -1820,6 +1841,7 @@ async function forwardCodexStream(input: {
 function createCodexUsageMeterStream(
   upstreamBody: ReadableStream<Uint8Array>,
   handlers: {
+    replay?: ReturnType<typeof reasoningReplay>;
     onCompleted: (usage: UsageSnapshot) => void;
     onError: (error: unknown, usage: UsageSnapshot) => void;
     onFirstToken?: () => void;
@@ -1862,9 +1884,12 @@ function createCodexUsageMeterStream(
   function processText(
     text: string,
     controller: ReadableStreamDefaultController<Uint8Array>,
+    flush = false,
   ) {
-    const frames = framer.push(text);
+    const frames = flush ? framer.flush() : framer.push(text);
     for (const frame of frames) {
+      if (frame.event?.type === "response.completed") handlers.replay?.complete(frame.event.response);
+      if (frame.event?.type === "error" || frame.event?.type === "response.failed") handlers.replay?.reject(frame.data);
       handleCodexStreamFrame(
         frame.event,
         (nextUsage) => {
@@ -1898,19 +1923,7 @@ function createCodexUsageMeterStream(
         if (tail) {
           processText(tail, controller);
         }
-        for (const frame of framer.flush()) {
-          handleCodexStreamFrame(
-            frame.event,
-            (nextUsage) => {
-              usage = nextUsage;
-            },
-            reportFirstTokenOnce,
-            () => {
-              upstreamCompleted = true;
-            },
-          );
-          controller.enqueue(encoder.encode(frame.frame));
-        }
+        processText("", controller, true);
         if (upstreamCompleted) {
           reportCompletedOnce();
         } else {
@@ -2282,6 +2295,8 @@ function tapStream(
   );
 }
 
+const decompressZstd = promisify(zstdDecompress);
+
 async function readJsonObject(request: Request) {
   const contentLength = Number(request.headers.get("content-length") || 0);
   if (contentLength > 100 * 1024 * 1024) {
@@ -2289,7 +2304,12 @@ async function readJsonObject(request: Request) {
   }
   let parsed: unknown;
   try {
-    parsed = await request.json();
+    if (request.headers.get("content-encoding") === "zstd") {
+      const decoded = await decompressZstd(await request.bytes(), { maxOutputLength: 100 * 1024 * 1024 });
+      parsed = JSON.parse(decoded.toString("utf8"));
+    } else {
+      parsed = await request.json();
+    }
   } catch {
     throw new HttpError(400, "invalid_json", "Request body must be valid JSON");
   }
@@ -2478,11 +2498,12 @@ async function handleCodexClaudeMessages(input: {
   }
   const restoreName = (name: string) => restoreOriginalToolName(name, toolNameMaps);
   const stream = payload.stream === true;
-  const promptCacheKey = claudeCodePromptCacheKey(request.headers, payload, model) || codexPromptCacheKeyForApiKey(apiKey);
+  const promptCacheKey = codexSessionKey(apiKey.id, request.headers, payload, converted, "messages");
+  const replay = reasoningReplay(converted, apiKey.id, channel.credentialId, promptCacheKey);
   if (stream) {
     const response = await forwardCodexStream({
       request, startedAt, start, apiKey, channel, payload: converted, upstreamPath: "/responses", requestType,
-      fallbackContentType: "text/event-stream; charset=utf-8", requestBody: payload, promptCacheKey, timing,
+      fallbackContentType: "text/event-stream; charset=utf-8", requestBody: payload, promptCacheKey, replay, timing,
     });
     if (!response.ok || !response.body) {
       const status = response.ok ? 502 : response.status;
@@ -2506,6 +2527,7 @@ async function handleCodexClaudeMessages(input: {
     upstreamBody: result.text, timing,
   };
   if (!result.response.ok) {
+    replay?.reject(result.text);
     recordChannelFailure(channel, { statusCode: result.response.status, message: result.text.slice(0, 500) });
     appendSuccessLog({ ...context, statusCode: result.response.status, usage: emptyUsage(),
       errorCode: "upstream_error", errorMessage: result.text.slice(0, 500) });
@@ -2515,6 +2537,7 @@ async function handleCodexClaudeMessages(input: {
       message: "Upstream request failed",
     } }, { status, headers: copyAccountQuotaHeaders(result.response.headers) });
   }
+  replay?.complete(raw);
   recordChannelSuccess(channel);
   appendSuccessLog({ ...context, statusCode: 200, usage: extractUsageFromCodexResponse(raw) });
   return Response.json(responsesToClaudeMessage(raw && typeof raw === "object" ? raw as Record<string, unknown> : {},
