@@ -103,3 +103,23 @@ test("concurrent overview requests share one computation and the cache", async (
   const [first, second] = await Promise.all([getAdminOverviewStats(), getAdminOverviewStats()]);
   assert.equal(first, second);
 });
+
+test("a stale overview is served at once and recomputed; fresh waits for new data", async () => {
+  getLogDb().exec("DELETE FROM request_logs");
+  // Past the 15 s cache of the earlier tests.
+  const before = await getAdminOverviewStats({ fresh: true, now: Date.now() + 30_000 });
+  assert.equal(before.totals.requestCount, 0);
+  log({ at: new Date().toISOString(), latencyMs: 5 });
+  const later = Date.now() + 60_000;
+
+  // Expired cache: the old result comes back without waiting for the scan.
+  const stale = await getAdminOverviewStats({ now: later });
+  assert.equal(stale, before);
+  // The background computation started by that call now serves the new row.
+  const recomputed = await getAdminOverviewStats({ fresh: true, now: later + 60_000 });
+  assert.equal(recomputed.totals.requestCount, 1);
+
+  log({ at: new Date().toISOString(), latencyMs: 5 });
+  const fresh = await getAdminOverviewStats({ fresh: true, now: later + 120_000 });
+  assert.equal(fresh.totals.requestCount, 2);
+});

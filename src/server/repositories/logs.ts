@@ -22,10 +22,12 @@ const OVERVIEW_DAILY_WINDOW_DAYS = 30;
 const LATENCY_SAMPLE_LIMIT = 1_000;
 const FIRST_TOKEN_SAMPLE_LIMIT = 500;
 
-let adminOverviewCache: {
-  expiresAt: number;
-  value: AdminOverviewStats;
-} | null = null;
+// Next bundles this module separately for instrumentation.ts and each route,
+// so the cache lives on globalThis for the startup warm-up to reach the route.
+const adminOverview = ((globalThis as { __relayAdminOverview?: {
+  cache: { expiresAt: number; value: AdminOverviewStats } | null;
+  pending: Promise<AdminOverviewStats> | null;
+} }).__relayAdminOverview ??= { cache: null, pending: null });
 
 export interface RequestLogInput {
   startedAt: string;
@@ -360,7 +362,7 @@ export function pruneRequestLogs(
     db.exec("VACUUM");
   }
 
-  adminOverviewCache = null;
+  adminOverview.cache = null;
   return {
     summaryRetentionDays,
     detailRetentionDays,
@@ -813,20 +815,26 @@ function requestLogWhere(input: RequestLogQueryInput) {
   };
 }
 
-// Concurrent callers (page render, overview route) share one computation.
-let adminOverviewPending: Promise<AdminOverviewStats> | null = null;
-
-export async function getAdminOverviewStats(): Promise<AdminOverviewStats> {
-  const now = Date.now();
-  if (adminOverviewCache && adminOverviewCache.expiresAt > now) {
-    return adminOverviewCache.value;
+// Concurrent callers share one computation. The computation takes seconds on a
+// production-sized log, so once a result exists a caller gets it at once and a
+// stale one is recomputed in the background; fresh waits for a new result.
+export async function getAdminOverviewStats(
+  options: { fresh?: boolean; now?: number } = {},
+): Promise<AdminOverviewStats> {
+  const cached = adminOverview.cache;
+  if (cached && cached.expiresAt > (options.now ?? Date.now())) {
+    return cached.value;
   }
-  if (!adminOverviewPending) {
-    adminOverviewPending = computeAdminOverviewStats().finally(() => {
-      adminOverviewPending = null;
+  if (!adminOverview.pending) {
+    adminOverview.pending = computeAdminOverviewStats().finally(() => {
+      adminOverview.pending = null;
     });
   }
-  return adminOverviewPending;
+  if (cached && !options.fresh) {
+    adminOverview.pending.catch(() => {});
+    return cached.value;
+  }
+  return adminOverview.pending;
 }
 
 async function computeAdminOverviewStats(): Promise<AdminOverviewStats> {
@@ -843,7 +851,7 @@ async function computeAdminOverviewStats(): Promise<AdminOverviewStats> {
     byRequestType: getGroupedUsageStats(window, "request_type"),
     byDay: getDailyUsageStats(window),
   };
-  adminOverviewCache = {
+  adminOverview.cache = {
     expiresAt: Date.now() + ADMIN_OVERVIEW_CACHE_TTL_MS,
     value,
   };

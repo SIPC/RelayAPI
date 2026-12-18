@@ -451,7 +451,7 @@ export function AdminDashboard({
   }
 
   async function refreshOverviewStats() {
-    const stats = await getOverview();
+    const stats = await getOverview({ fresh: true });
     setOverviewStats(stats);
     setOverviewError(null);
     setSnapshotTime(Date.now());
@@ -465,6 +465,16 @@ export function AdminDashboard({
         if (!cancelled) {
           setOverviewStats(stats);
           setOverviewError(null);
+        }
+        // The server answers at once with its last result; when that is old,
+        // show it and replace it once a new one is computed.
+        if (!cancelled && Date.now() - Date.parse(stats.generatedAt) > OVERVIEW_STALE_MS) {
+          getOverview({ fresh: true }).then(
+            (fresh) => {
+              if (!cancelled) setOverviewStats(fresh);
+            },
+            () => {},
+          );
         }
       },
       (error) => {
@@ -8183,6 +8193,8 @@ function formatDetailValue(value: unknown) {
 }
 
 const OVERVIEW_TREND_DAYS = 7;
+// An overview older than this is shown, then replaced by a new computation.
+const OVERVIEW_STALE_MS = 60_000;
 
 type DailyUsageRow = AdminOverviewStats["byDay"][number];
 
@@ -9297,14 +9309,15 @@ function formatNumber(value: number) {
   }).format(value);
 }
 
+// Counts of 10,000 and up as W (万), such as 1.2W.
 function formatCompactNumber(value: number) {
   if (!Number.isFinite(value)) {
     return "0";
   }
-  return new Intl.NumberFormat("zh-CN", {
-    maximumFractionDigits: value >= 1000 ? 1 : 0,
-    notation: "compact",
-  }).format(value);
+  if (Math.abs(value) < 10_000) {
+    return formatNumber(value);
+  }
+  return `${Number((value / 10_000).toFixed(1))}W`;
 }
 
 function formatTokenNumber(value: number) {

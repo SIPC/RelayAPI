@@ -15,5 +15,9 @@ export async function register() {
     startCodexCredentialRefreshScheduler();
     startClaudeCredentialRefreshScheduler();
     startClaudeQuotaScheduler();
+    // The first admin visit after a restart would otherwise wait for the
+    // overview scan; compute it once now, off the startup path.
+    const { getAdminOverviewStats } = await import("./src/server/repositories/logs");
+    setTimeout(() => void getAdminOverviewStats().catch(() => {}), 5_000).unref();
   }
 }

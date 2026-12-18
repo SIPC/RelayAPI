@@ -662,8 +662,11 @@ export function logoutWebSession() {
   });
 }
 
-export function getOverview() {
-  return adminRequest<AdminOverviewStats>("/api/admin/overview");
+// fresh waits for a new computation instead of taking the server's last result.
+export function getOverview(options: { fresh?: boolean } = {}) {
+  return adminRequest<AdminOverviewStats>(
+    options.fresh ? "/api/admin/overview?fresh=1" : "/api/admin/overview",
+  );
 }
 
 export function getUsageRanking(input: { date: string; days: 1 | 7; timeZone: string }) {
@@ -763,7 +766,7 @@ export async function getDashboardSnapshot(
     listProxyPoolItems(),
     getGlobalSettings(),
     getRequestLogs(requestLogLimit),
-    getOverview(),
+    getOverview({ fresh: true }),
   ]);
 
   return {
