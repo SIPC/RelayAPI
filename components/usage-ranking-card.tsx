@@ -192,10 +192,10 @@ function HourlyChart({ report, metric, days }: { report: UsageRankingReport; met
 function RankingTable({ rows, metric, total }: {
   rows: UsageRankingRow[]; metric: Metric; total: UsageRankingReport["totals"];
 }) {
-  if (!rows.length) {
-    return <div className="py-8 text-center text-sm text-muted-foreground">这段时间没有请求</div>;
+  const sorted = rows.filter(row => row[metric] > 0).sort((a, b) => b[metric] - a[metric] || b.weighted - a.weighted);
+  if (!sorted.length) {
+    return <div className="py-8 text-center text-sm text-muted-foreground">{rows.length ? "这段时间没有消耗" : "这段时间没有请求"}</div>;
   }
-  const sorted = [...rows].sort((a, b) => b[metric] - a[metric] || b.weighted - a.weighted);
   const max = Math.max(sorted[0][metric], 1);
   return (
     <Table>

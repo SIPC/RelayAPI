@@ -22,9 +22,9 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 const { appendRequestLog } = await import("../src/server/repositories/logs.ts");
 const { getUsageRanking } = await import("../src/server/services/usageRanking.ts");
 
-function log({ at, key, model = "claude-opus", credential = "cred-1", prompt = 0, cached = 0, cacheWrite, output = 0, status = 200 }) {
+function log({ at, key, model = "claude-opus", credential = "cred-1", prompt = 0, cached = 0, cacheWrite, output = 0, status = 200, requestType = "messages" }) {
   appendRequestLog({
-    startedAt: at, completedAt: at, method: "POST", path: "/v1/messages", requestType: "messages", stream: true,
+    startedAt: at, completedAt: at, method: "POST", path: "/v1/messages", requestType, stream: true,
     model, statusCode: status, latencyMs: 100, apiKeyId: key, apiKeyPrefix: key + "-p", apiKeyName: key.toUpperCase(),
     channelId: "ch", channelName: "Ch", credentialId: credential, credentialEmail: credential + "@example.com",
     usage: { promptTokens: prompt, completionTokens: output, totalTokens: prompt + output, cachedTokens: cached, cacheWriteTokens: cacheWrite },
@@ -42,6 +42,21 @@ log({ at: "2026-12-04T12:00:00.000Z", key: "week", prompt: 5 }); // local 12-04 
 log({ at: "2026-12-03T12:00:00.000Z", key: "older", prompt: 5 }); // local 12-03, outside
 
 const now = Date.parse("2026-12-12T00:00:00Z");
+
+test("merge unnamed usage across quarters, keep failed calls and omit empty badges and model lists", async () => {
+  const base = { at: "2026-12-01T00:00:00Z", key: "a", model: "" };
+  log({ ...base, requestType: "models" });
+  log({ ...base, prompt: 20 });
+  log({ ...base, at: "2026-12-01T01:00:00Z", output: 3 });
+  log({ ...base, model: "unused", status: 503 });
+  log({ ...base, key: "b", status: 400 });
+  const report = await getUsageRanking({ date: "2026-12-01", timeZone: "UTC" }, now);
+  assert.deepEqual([report.totals.requests, report.totals.errors, report.totals.weighted], [4, 2, 35]);
+  assert.deepEqual(report.byApiKey[0].models, [{ model: "未知模型", requests: 2, total: 23, weighted: 35 }]);
+  assert.deepEqual(report.byApiKey[1].models, []);
+  assert.deepEqual(report.byCredential[0].models.map(m => m.model), ["未知模型"]);
+  assert.equal(report.byModel[0].models.length, 1);
+});
 
 test("single day uses local midnight, splits token classes and ranks by weighted cost", async () => {
   const report = await getUsageRanking({ date: "2026-12-10", days: 1, timeZone: "Asia/Singapore" }, now);

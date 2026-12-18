@@ -69,11 +69,12 @@ export async function getUsageRanking(
     const hourRow = hours.get(hour);
     if (hourRow) addTokens(hourRow, tokens);
     const key = keyNames.get(group.api_key_id);
+    const model = group.model.trim() || "未知模型";
     addRow(byApiKey, group.api_key_id, key?.name || group.api_key_name || "未知 Key",
-      key?.prefix ?? null, group.model, tokens);
+      key?.prefix ?? null, model, tokens);
     addRow(byCredential, group.credential_id, group.credential_email || group.credential_id || "未记录",
-      group.credential_email ? group.credential_id : null, group.model, tokens);
-    addRow(byModel, group.model, group.model || "未知模型", null, group.model, tokens);
+      group.credential_email ? group.credential_id : null, model, tokens);
+    addRow(byModel, model, model, null, model, tokens);
   }
 
   const availableSince = (getLogDb().prepare("SELECT MIN(started_at) AS first FROM request_logs").get() as
@@ -108,7 +109,7 @@ async function dayGroups(date: string, timeZone: string, isToday: boolean, now: 
       COALESCE(SUM(cache_write_tokens), 0) AS cache_write,
       SUM(completion_tokens) AS output, SUM(total_tokens) AS total
     FROM request_logs INDEXED BY idx_request_logs_started
-    WHERE started_at >= ? AND started_at < ?
+    WHERE started_at >= ? AND started_at < ? AND request_type <> 'models'
     GROUP BY quarter, 2, 4, model`)
     .all(new Date(localMidnight(date, timeZone)).toISOString(),
       new Date(localMidnight(addDays(date, 1), timeZone)).toISOString()) as DayGroup[];
@@ -141,9 +142,10 @@ function addRow(
     rows.set(key, row);
   }
   addTokens(row, tokens);
+  if (!tokens.weighted) return;
   let entry = row.models.find((item) => item.model === model);
   if (!entry) {
-    entry = { model: model || "未知模型", requests: 0, total: 0, weighted: 0 };
+    entry = { model, requests: 0, total: 0, weighted: 0 };
     row.models.push(entry);
   }
   entry.requests += tokens.requests;
