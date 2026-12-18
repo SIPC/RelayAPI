@@ -31,6 +31,7 @@ import {
 
 import { QuotaBurnPanel } from "@/components/quota-burn-panel";
 import { UpstreamCredentialsPanel } from "@/components/upstream-credentials-panel";
+import { UsageRankingCard } from "@/components/usage-ranking-card";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -1662,6 +1663,8 @@ function OverviewSection({
           icon={RouteIcon}
         />
       </div>
+
+      <UsageRankingCard />
 
       {overviewStats ? (
         <OverviewStatsCards overviewStats={overviewStats} />

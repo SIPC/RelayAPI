@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { registerHooks } from "node:module";
+import { test } from "node:test";
+
+// Usage ranking on a synthetic log database; expectations are worked out by hand.
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-usage-ranking-"));
+process.env.DATA_DIR = dataDir;
+process.env.RELAY_MAIN_DB_PATH = path.join(dataDir, "main.sqlite");
+process.env.RELAY_LOG_DB_PATH = path.join(dataDir, "logs.sqlite");
+process.env.RELAY_ENCRYPTION_KEY = "synthetic-ranking-test-secret";
+process.env.RELAY_IMPORT_LEGACY_CREDENTIALS = "0";
+const projectRoot = new URL("../", import.meta.url);
+registerHooks({ resolve(specifier, context, nextResolve) {
+  if (specifier === "server-only") return { url: "data:text/javascript,export {};", shortCircuit: true };
+  if (specifier.startsWith("@/")) return nextResolve(new URL(specifier.slice(2) + ".ts", projectRoot).href, context);
+  return nextResolve(specifier, context);
+} });
+
+const { appendRequestLog } = await import("../src/server/repositories/logs.ts");
+const { getUsageRanking } = await import("../src/server/services/usageRanking.ts");
+
+function log({ at, key, model = "claude-opus", credential = "cred-1", prompt = 0, cached = 0, cacheWrite, output = 0, status = 200 }) {
+  appendRequestLog({
+    startedAt: at, completedAt: at, method: "POST", path: "/v1/messages", requestType: "messages", stream: true,
+    model, statusCode: status, latencyMs: 100, apiKeyId: key, apiKeyPrefix: key + "-p", apiKeyName: key.toUpperCase(),
+    channelId: "ch", channelName: "Ch", credentialId: credential, credentialEmail: credential + "@example.com",
+    usage: { promptTokens: prompt, completionTokens: output, totalTokens: prompt + output, cachedTokens: cached, cacheWriteTokens: cacheWrite },
+  });
+}
+
+// Singapore is UTC+8, so local 2026-12-10 runs from 12-09T16:00Z to 12-10T16:00Z.
+log({ at: "2026-12-09T15:59:59.999Z", key: "early", prompt: 999 }); // local 12-09 23:59
+log({ at: "2026-12-09T16:00:00.000Z", key: "a", prompt: 1000, cached: 600, cacheWrite: 100, output: 50 }); // local 00:00
+log({ at: "2026-12-10T01:20:00.000Z", key: "a", model: "gpt-5", credential: "cred-2", prompt: 200, output: 10, status: 500 }); // local 09:20
+log({ at: "2026-12-10T05:00:00.000Z", key: "b", prompt: 100, output: 300 }); // local 13:00
+log({ at: "2026-12-10T15:59:59.999Z", key: "b", prompt: 10 }); // local 23:59
+log({ at: "2026-12-10T16:00:00.000Z", key: "late", prompt: 777 }); // local 12-11 00:00
+log({ at: "2026-12-04T12:00:00.000Z", key: "week", prompt: 5 }); // local 12-04 20:00, inside 12-04..12-10
+log({ at: "2026-12-03T12:00:00.000Z", key: "older", prompt: 5 }); // local 12-03, outside
+
+const now = Date.parse("2026-12-12T00:00:00Z");
+
+test("single day uses local midnight, splits token classes and ranks by weighted cost", async () => {
+  const report = await getUsageRanking({ date: "2026-12-10", days: 1, timeZone: "Asia/Singapore" }, now);
+  assert.equal(report.from, "2026-12-09T16:00:00.000Z");
+  assert.equal(report.to, "2026-12-10T16:00:00.000Z");
+  assert.equal(report.hours.length, 24);
+  assert.equal(report.hours[0].hour, "2026-12-10T00");
+  assert.equal(report.totals.requests, 4);
+  assert.equal(report.totals.errors, 1);
+
+  // a: input (1000-600-100)+200 = 500, cache read 600, write 100, output 60.
+  // weighted = 500 + 60 + 125 + 300 = 985. b: input 110, output 300 -> 110 + 1500 = 1610.
+  assert.deepEqual(report.byApiKey.map((row) => [row.key, row.weighted]), [["b", 1610], ["a", 985]]);
+  const a = report.byApiKey[1];
+  assert.deepEqual([a.input, a.cacheRead, a.cacheWrite, a.output, a.total], [500, 600, 100, 60, 1260]);
+  assert.equal(a.label, "A");
+  // gpt-5 for a: 200 + 50 = 250 weighted; claude-opus: 300 + 60 + 125 + 250 = 735.
+  assert.deepEqual(a.models.map((m) => [m.model, m.weighted]), [["claude-opus", 735], ["gpt-5", 250]]);
+
+  assert.deepEqual(report.byCredential.map((row) => [row.key, row.weighted]), [["cred-1", 2345], ["cred-2", 250]]);
+  assert.equal(report.byCredential[0].label, "cred-1@example.com");
+  assert.deepEqual(report.byModel.map((row) => row.key), ["claude-opus", "gpt-5"]);
+
+  const busy = report.hours.filter((hour) => hour.requests).map((hour) => [hour.hour, hour.requests]);
+  assert.deepEqual(busy, [["2026-12-10T00", 1], ["2026-12-10T09", 1], ["2026-12-10T13", 1], ["2026-12-10T23", 1]]);
+});
+
+test("seven days end on the chosen date and include its first local day", async () => {
+  const report = await getUsageRanking({ date: "2026-12-10", days: 7, timeZone: "Asia/Singapore" }, now);
+  assert.equal(report.from, "2026-12-03T16:00:00.000Z");
+  assert.equal(report.hours.length, 7 * 24);
+  assert.deepEqual(report.byApiKey.map((row) => row.key).sort(), ["a", "b", "early", "week"]);
+});
+
+test("time zones with a 45-minute offset bucket into their own local hours", async () => {
+  // Kathmandu is UTC+5:45: 01:20Z is local 07:05, 05:00Z is local 10:45.
+  const report = await getUsageRanking({ date: "2026-12-10", days: 1, timeZone: "Asia/Kathmandu" }, now);
+  assert.equal(report.from, "2026-12-09T18:15:00.000Z");
+  const busy = report.hours.filter((hour) => hour.requests).map((hour) => hour.hour);
+  assert.deepEqual(busy, ["2026-12-10T07", "2026-12-10T10", "2026-12-10T21"]);
+});
+
+test("rejects bad input", async () => {
+  await assert.rejects(getUsageRanking({ date: "2026-13-40", days: 1, timeZone: "UTC" }, now), /date/);
+  await assert.rejects(getUsageRanking({ date: "2026-12-10", days: 3, timeZone: "UTC" }, now), /days/);
+  await assert.rejects(getUsageRanking({ date: "2026-12-10", days: 1, timeZone: "Mars/Base" }, now), /time zone/);
+});

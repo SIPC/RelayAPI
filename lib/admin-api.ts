@@ -18,6 +18,7 @@ import type {
   QuotaBurnReport,
   UpstreamCredentialRecord,
   UpstreamOperation,
+  UsageRankingReport,
 } from "@/src/shared/types/entities";
 
 export type ClaudeQuotaReport = SharedClaudeQuotaReport;
@@ -663,6 +664,11 @@ export function logoutWebSession() {
 
 export function getOverview() {
   return adminRequest<AdminOverviewStats>("/api/admin/overview");
+}
+
+export function getUsageRanking(input: { date: string; days: 1 | 7; timeZone: string }) {
+  const params = new URLSearchParams({ date: input.date, days: String(input.days), tz: input.timeZone });
+  return adminRequest<UsageRankingReport>(`/api/admin/usage-ranking?${params}`);
 }
 
 export function getGlobalSettings() {

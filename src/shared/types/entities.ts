@@ -557,6 +557,46 @@ export interface AdminOverviewTotals {
   lastRequestAt: string | null;
 }
 
+// Token classes of a usage ranking. input excludes cache reads and cache
+// writes; weighted prices them as input 1, cache read 0.1, cache write 1.25,
+// output 5.
+export interface UsageRankingTokens {
+  requests: number;
+  errors: number;
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+  total: number;
+  weighted: number;
+}
+
+export interface UsageRankingRow extends UsageRankingTokens {
+  key: string;
+  label: string;
+  subLabel: string | null;
+  models: Array<{ model: string; requests: number; total: number; weighted: number }>;
+}
+
+// hour is local to the report's time zone, as "YYYY-MM-DDTHH".
+export interface UsageRankingHour extends UsageRankingTokens {
+  hour: string;
+}
+
+export interface UsageRankingReport {
+  generatedAt: string;
+  timeZone: string;
+  from: string;
+  to: string;
+  availableSince: string | null;
+  priceWeights: { input: number; cacheRead: number; cacheWrite: number; output: number };
+  totals: UsageRankingTokens;
+  hours: UsageRankingHour[];
+  byApiKey: UsageRankingRow[];
+  byCredential: UsageRankingRow[];
+  byModel: UsageRankingRow[];
+}
+
 export interface AdminOverviewStats {
   generatedAt: string;
   totals: AdminOverviewTotals;
