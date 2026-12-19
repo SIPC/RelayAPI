@@ -219,10 +219,18 @@ CODEX_USER_AGENT="codex-tui/0.179.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (cod
   "credentials": [],
   "keyUsage": {
     "asOf": "2026-12-19T10:00:00.000Z",
-    "last24h": { "requestCount": 12, "totalTokens": 3500 },
-    "last7d": { "requestCount": 60, "totalTokens": 17000, "truncated": false },
+    "last24h": {
+      "requestCount": 12, "totalTokens": 3500,
+      "promptTokens": 2800, "completionTokens": 700, "cachedTokens": 1600
+    },
+    "last7d": {
+      "requestCount": 60, "totalTokens": 17000, "truncated": false,
+      "promptTokens": 13500, "completionTokens": 3500, "cachedTokens": 9200
+    },
     "total": {
       "requestCount": 85, "totalTokens": 24000,
+      "promptTokens": 19000, "completionTokens": 5000, "cachedTokens": 12500,
+      "breakdownTruncated": false,
       "scope": "available_history", "firstRequestAt": "2026-12-10T09:00:00.000Z"
     }
   }
@@ -231,7 +239,9 @@ CODEX_USER_AGENT="codex-tui/0.179.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (cod
 
 按管理台概览口径统计已记录的请求，包含失败和零 Token 请求，Token 直接累加 `total_tokens`。查用量本身不计数。`last24h` 和 `last7d` 分别从 `asOf` 往前滚动 24 和 168 小时，按请求开始时间计算，包含起止时刻。若日志保留不足 7 天且窗口内有请求已归档，`last7d.truncated` 为 `true`，该窗口只含仍有日志的部分。
 
-`total` 是**可用历史累计**。`firstRequestAt` 是计入的最早请求时间，没有记录时为 `null`，计数为 0。升级前已清理的记录无法恢复，不能据此推算 Key 从创建至今的完整用量。升级后清理日志时会按 Key 保留请求数、Token 总数和首末时间，清理不会减少累计值。
+三个时间范围都返回输入 `promptTokens`、输出 `completionTokens` 和缓存命中 `cachedTokens`。缓存命中已包含在输入中，不要再加到 `totalTokens`。
+
+`total` 是**可用历史累计**。`firstRequestAt` 是计入的最早请求时间，没有记录时为 `null`，计数为 0。升级前已清理的记录无法恢复，不能据此推算 Key 从创建至今的完整用量。清理日志时会按 Key 保留请求数、Token 总数、三项明细和首末时间。若旧版归档只保留了 Token 总数，`total.breakdownTruncated` 为 `true`，三项明细只统计能追溯的部分，总数仍包含旧归档。
 
 `credentials` 仍只展示该 Key 明确绑定通道中的已启用 Codex OAuth 凭据的 WHAM 额度。每份凭据分别提供 5 小时和每周窗口，不相加、不平均，不代表下一次请求一定选中的账号，也不是 Relay Key 的每日 Token 余额。
 

@@ -322,13 +322,17 @@ export function pruneRequestLogs(
     );
     // Move counts and delete their source rows in the same transaction.
     db.prepare(`INSERT INTO api_key_usage_archive
-        (api_key_id, first_at, last_at, request_count, total_tokens)
-      SELECT api_key_id, MIN(started_at), MAX(started_at), COUNT(*), SUM(total_tokens)
+        (api_key_id, first_at, last_at, request_count, total_tokens, prompt_tokens, completion_tokens, cached_tokens)
+      SELECT api_key_id, MIN(started_at), MAX(started_at), COUNT(*), SUM(total_tokens),
+        SUM(prompt_tokens), SUM(completion_tokens), SUM(cached_tokens)
       FROM request_logs WHERE started_at < ? AND api_key_id IS NOT NULL AND api_key_id <> ''
       GROUP BY api_key_id
       ON CONFLICT(api_key_id) DO UPDATE SET
         first_at = MIN(first_at, excluded.first_at), last_at = MAX(last_at, excluded.last_at),
         request_count = request_count + excluded.request_count,
+        prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+        completion_tokens = completion_tokens + excluded.completion_tokens,
+        cached_tokens = cached_tokens + excluded.cached_tokens,
         total_tokens = total_tokens + excluded.total_tokens`).run(summaryCutoff);
     deleted.requestLogs = changedRows(
       db
@@ -451,32 +455,47 @@ export function getApiKeyUsage(apiKeyId: string, now = Date.now()) {
   const asOf = new Date(now).toISOString();
   const day = new Date(now - 86_400_000).toISOString();
   const week = new Date(now - 7 * 86_400_000).toISOString();
+  const counts = (prefix: string, filter: string) => `
+    COUNT(*) ${filter} AS ${prefix}_requests,
+    COALESCE(SUM(total_tokens) ${filter}, 0) AS ${prefix}_tokens,
+    COALESCE(SUM(prompt_tokens) ${filter}, 0) AS ${prefix}_prompt,
+    COALESCE(SUM(completion_tokens) ${filter}, 0) AS ${prefix}_completion,
+    COALESCE(SUM(cached_tokens) ${filter}, 0) AS ${prefix}_cached`;
   // One SQLite snapshot prevents double counting across a concurrent prune.
   const row = getLogDb().prepare(`
     WITH live AS (
-      SELECT MIN(started_at) AS first_at, COUNT(*) AS requests, COALESCE(SUM(total_tokens), 0) AS tokens,
-        COUNT(*) FILTER (WHERE started_at >= $day) AS day_requests,
-        COALESCE(SUM(total_tokens) FILTER (WHERE started_at >= $day), 0) AS day_tokens,
-        COUNT(*) FILTER (WHERE started_at >= $week) AS week_requests,
-        COALESCE(SUM(total_tokens) FILTER (WHERE started_at >= $week), 0) AS week_tokens
+      SELECT MIN(started_at) AS first_at, ${counts("live", "")},
+        ${counts("day", "FILTER (WHERE started_at >= $day)")},
+        ${counts("week", "FILTER (WHERE started_at >= $week)")}
       FROM request_logs WHERE api_key_id = $key AND started_at <= $now
     )
     SELECT live.*, a.first_at AS archived_first, a.last_at AS archived_last,
-      COALESCE(a.request_count, 0) AS archived_requests, COALESCE(a.total_tokens, 0) AS archived_tokens
+      a.request_count, a.total_tokens, a.prompt_tokens, a.completion_tokens, a.cached_tokens, a.breakdown_truncated
     FROM live LEFT JOIN api_key_usage_archive a ON a.api_key_id = $key
-  `).get({ $key: apiKeyId, $now: asOf, $day: day, $week: week }) as {
+  `).get({ $key: apiKeyId, $now: asOf, $day: day, $week: week }) as Record<
+    `${"live" | "day" | "week"}_${"requests" | "tokens" | "prompt" | "completion" | "cached"}`, number
+  > & {
     first_at: string | null; archived_first: string | null; archived_last: string | null;
-    requests: number; tokens: number; archived_requests: number; archived_tokens: number;
-    day_requests: number; day_tokens: number; week_requests: number; week_tokens: number;
+    request_count: number | null; total_tokens: number | null; prompt_tokens: number | null;
+    completion_tokens: number | null; cached_tokens: number | null; breakdown_truncated: number | null;
   };
+  const rolling = (period: "day" | "week") => ({
+    requestCount: row[`${period}_requests`], totalTokens: row[`${period}_tokens`],
+    promptTokens: row[`${period}_prompt`], completionTokens: row[`${period}_completion`],
+    cachedTokens: row[`${period}_cached`],
+  });
   return {
     asOf,
-    last24h: { requestCount: row.day_requests, totalTokens: row.day_tokens },
-    last7d: { requestCount: row.week_requests, totalTokens: row.week_tokens,
+    last24h: rolling("day"),
+    last7d: { ...rolling("week"),
       truncated: row.archived_last !== null && row.archived_last >= week },
     total: {
-      requestCount: row.requests + row.archived_requests,
-      totalTokens: row.tokens + row.archived_tokens,
+      requestCount: row.live_requests + (row.request_count ?? 0),
+      totalTokens: row.live_tokens + (row.total_tokens ?? 0),
+      promptTokens: row.live_prompt + (row.prompt_tokens ?? 0),
+      completionTokens: row.live_completion + (row.completion_tokens ?? 0),
+      cachedTokens: row.live_cached + (row.cached_tokens ?? 0),
+      breakdownTruncated: row.breakdown_truncated === 1,
       scope: "available_history",
       firstRequestAt: [row.first_at, row.archived_first].filter(Boolean).sort()[0] ?? null,
     },

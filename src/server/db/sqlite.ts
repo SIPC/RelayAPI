@@ -815,6 +815,14 @@ function migrateLogDb(db: DatabaseSync) {
       total_tokens INTEGER NOT NULL
     ) STRICT;
   `);
+
+  applyMigration(db, "011_api_key_token_breakdown", `
+    ALTER TABLE api_key_usage_archive ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE api_key_usage_archive ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE api_key_usage_archive ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE api_key_usage_archive ADD COLUMN breakdown_truncated INTEGER NOT NULL DEFAULT 0;
+    UPDATE api_key_usage_archive SET breakdown_truncated = 1 WHERE total_tokens > 0;
+  `);
 }
 
 function addColumnIfMissing(

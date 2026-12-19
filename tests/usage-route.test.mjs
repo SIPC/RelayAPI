@@ -116,10 +116,12 @@ test("key usage is private, rolling, and survives log pruning without Codex bind
     apiKeyId: owner.id, startedAt: new Date(now - age).toISOString(),
     method: "POST", path: "/v1/messages", requestType: "messages", stream: false,
     statusCode: tokens ? 200 : 500, latencyMs: 1,
-    usage: { promptTokens: tokens, completionTokens: 0, totalTokens: tokens, cachedTokens: 0 },
+    usage: { promptTokens: tokens ? tokens - 1 : 0, completionTokens: tokens ? 1 : 0,
+      totalTokens: tokens, cachedTokens: Math.floor(tokens / 4) },
   });
   assert.deepEqual((await read(key)).keyUsage.total,
-    { requestCount: 0, totalTokens: 0, scope: "available_history", firstRequestAt: null });
+    { requestCount: 0, totalTokens: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0,
+      breakdownTruncated: false, scope: "available_history", firstRequestAt: null });
   log(other, 0, 900);
   log(other, 12 * day, 800);
   log(key, -1, 700);
@@ -133,9 +135,10 @@ test("key usage is private, rolling, and survives log pruning without Codex bind
   assert.deepEqual(result.credentials, []);
   assert.deepEqual(result.keyUsage, {
     asOf: "2026-11-21T10:00:00.000Z",
-    last24h: { requestCount: 2, totalTokens: 2 },
-    last7d: { requestCount: 4, totalTokens: 14, truncated: false },
-    total: { requestCount: 6, totalTokens: 62, scope: "available_history", firstRequestAt: "2026-11-09T10:00:00.000Z" },
+    last24h: { requestCount: 2, totalTokens: 2, promptTokens: 1, completionTokens: 1, cachedTokens: 0 },
+    last7d: { requestCount: 4, totalTokens: 14, promptTokens: 11, completionTokens: 3, cachedTokens: 3, truncated: false },
+    total: { requestCount: 6, totalTokens: 62, promptTokens: 57, completionTokens: 5, cachedTokens: 15,
+      breakdownTruncated: false, scope: "available_history", firstRequestAt: "2026-11-09T10:00:00.000Z" },
   });
   for (const days of [10, 7, 7]) {
     pruneRequestLogs({ summaryRetentionDays: days, detailRetentionDays: 1 });
