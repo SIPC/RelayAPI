@@ -32,10 +32,9 @@ const CLASSES = [
 
 // Hourly usage and a consumption leaderboard for one local day or the seven
 // local days ending on it, in the browser's time zone.
-export function UsageRankingCard() {
-  const timeZone = React.useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone, []);
-  const today = localDate(new Date());
-  const [date, setDate] = React.useState(today);
+export function UsageRankingCard({ timeZone, today }: { timeZone: string; today: string }) {
+  const [selected, setDate] = React.useState<string | null>(null);
+  const date = selected && selected < today ? selected : today;
   const [days, setDays] = React.useState<1 | 7>(1);
   const [metric, setMetric] = React.useState<Metric>("weighted");
   const [dimension, setDimension] = React.useState<Dimension>("byApiKey");
@@ -43,7 +42,7 @@ export function UsageRankingCard() {
   const [error, setError] = React.useState<string | null>(null);
   const [reloads, setReloads] = React.useState(0);
   // The request each result answers; loading until it matches the current one.
-  const requestKey = `${date}|${days}|${reloads}`;
+  const requestKey = `${timeZone}|${date}|${days}|${reloads}`;
   const [loadedKey, setLoadedKey] = React.useState<string | null>(null);
   const loading = loadedKey !== requestKey;
 
@@ -94,8 +93,8 @@ export function UsageRankingCard() {
           </ToggleGroup>
           <Input type="date" aria-label={days === 7 ? "结束日期" : "日期"} className="h-7 w-38 text-sm"
             value={date} max={today} min={report?.availableSince ?? undefined}
-            onChange={(event) => event.target.value && setDate(event.target.value)} />
-          <Button size="sm" variant="ghost" disabled={date === today} onClick={() => setDate(today)}>今日</Button>
+            onChange={(event) => setDate(event.target.value === today ? null : event.target.value)} />
+          <Button size="sm" variant="ghost" disabled={date === today} onClick={() => setDate(null)}>今日</Button>
           <div className="ml-auto">
             <ToggleGroup variant="outline" size="sm" spacing={0} value={[metric]}
               onValueChange={(values) => values[0] && setMetric(values[0] as Metric)}>
@@ -106,10 +105,9 @@ export function UsageRankingCard() {
           </div>
         </div>
 
-        {error && <div className="text-sm text-destructive">{error}</div>}
-        {!report ? (
+        {loading ? (
           <Skeleton className="h-72 rounded-xl" />
-        ) : (
+        ) : error ? <div className="text-sm text-destructive">{error}</div> : report && (
           <>
             <Summary report={report} />
             <HourlyChart report={report} metric={metric} days={days} />
@@ -155,8 +153,9 @@ function Summary({ report }: { report: UsageRankingReport }) {
 
 function HourlyChart({ report, metric, days }: { report: UsageRankingReport; metric: Metric; days: 1 | 7 }) {
   const { priceWeights: weights } = report;
-  const data = report.hours.map((hour) => ({
-    hour: hour.hour,
+  const data = report.hours.map((hour, i, hours) => ({
+    hour: `${hour.hour} ${hour.offset}`,
+    tick: `${hour.hour.slice(11)}时${hours[i - 1]?.hour === hour.hour ? "②" : hours[i + 1]?.hour === hour.hour ? "①" : ""}`,
     requests: hour.requests,
     // Stack by token class; weighted stacks each class at its price.
     ...Object.fromEntries(CLASSES.map(({ key }) => [key,
@@ -170,8 +169,8 @@ function HourlyChart({ report, metric, days }: { report: UsageRankingReport; met
       <BarChart data={data} margin={{ top: 4, right: 4, bottom: 0, left: 4 }}>
         <CartesianGrid vertical={false} />
         <XAxis dataKey="hour" tickLine={false} axisLine={false} minTickGap={8}
-          ticks={days === 7 ? data.filter((row) => row.hour.endsWith("T00")).map((row) => row.hour) : undefined}
-          tickFormatter={(value: string) => (days === 7 ? value.slice(5, 10) : `${value.slice(11, 13)}时`)} />
+          ticks={days === 7 ? data.filter((row, i) => row.hour.slice(0, 10) !== data[i - 1]?.hour.slice(0, 10)).map((row) => row.hour) : undefined}
+          tickFormatter={(value: string) => days === 7 ? value.slice(5, 10) : data.find((row) => row.hour === value)?.tick ?? ""} />
         <YAxis width={44} tickLine={false} axisLine={false}
           tickFormatter={(value: number) => (metric === "requests" ? formatNumber(value) : formatTokens(value))} />
         <ChartTooltip cursor={{ fillOpacity: 0.4 }}
@@ -255,17 +254,12 @@ function RankingTable({ rows, metric, total }: {
   );
 }
 
-function localDate(date: Date) {
-  const pad = (part: number) => String(part).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
 function shiftDate(date: string, days: number) {
   return new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 }
 
 function hourLabel(hour: string) {
-  return hour ? `${hour.slice(5, 10)} ${hour.slice(11, 13)}:00–${hour.slice(11, 13)}:59` : "";
+  return hour ? `${hour.slice(5, 10)} ${hour.slice(11, 13)}时 · ${hour.slice(14)}` : "";
 }
 
 function formatShare(value: number, total: number) {

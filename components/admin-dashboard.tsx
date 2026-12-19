@@ -366,8 +366,9 @@ export function AdminDashboard({
     initialRequestLogsPage.data,
   );
   // Loaded after the first render; see app/page.tsx.
-  const [overviewStats, setOverviewStats] =
-    React.useState<AdminOverviewStats | null>(null);
+  const calendar = React.useSyncExternalStore(subscribeCalendar, browserCalendar, () => "");
+  const [overview, setOverview] = React.useState<{ calendar: string; stats: AdminOverviewStats } | null>(null);
+  const overviewStats = overview?.calendar === calendar ? overview.stats : null;
   const [overviewError, setOverviewError] = React.useState<string | null>(
     null,
   );
@@ -426,7 +427,7 @@ export function AdminDashboard({
       setProxyPool(snapshot.proxyPool);
       setGlobalSettings(snapshot.globalSettings);
       setRequestLogs(snapshot.requestLogs);
-      setOverviewStats(snapshot.overviewStats);
+      if (calendar === browserCalendar()) setOverview({ calendar, stats: snapshot.overviewStats });
       setOverviewError(null);
       setSnapshotTime(snapshot.generatedAt);
       toast.success("管理数据已刷新");
@@ -452,18 +453,19 @@ export function AdminDashboard({
 
   async function refreshOverviewStats() {
     const stats = await getOverview({ fresh: true });
-    setOverviewStats(stats);
+    if (calendar === browserCalendar()) setOverview({ calendar, stats });
     setOverviewError(null);
     setSnapshotTime(Date.now());
     return stats;
   }
 
   React.useEffect(() => {
+    if (!calendar) return;
     let cancelled = false;
     getOverview().then(
       (stats) => {
         if (!cancelled) {
-          setOverviewStats(stats);
+          setOverview({ calendar, stats });
           setOverviewError(null);
         }
         // The server answers at once with its last result; when that is old,
@@ -471,7 +473,7 @@ export function AdminDashboard({
         if (!cancelled && Date.now() - Date.parse(stats.generatedAt) > OVERVIEW_STALE_MS) {
           getOverview({ fresh: true }).then(
             (fresh) => {
-              if (!cancelled) setOverviewStats(fresh);
+              if (!cancelled) setOverview({ calendar, stats: fresh });
             },
             () => {},
           );
@@ -486,7 +488,7 @@ export function AdminDashboard({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [calendar]);
 
   function handleRequestLogsLoaded(logs: AdminDashboardRequestLogRow[]) {
     setRequestLogs(logs);
@@ -840,6 +842,7 @@ export function AdminDashboard({
           <section className="min-w-0">
             {activeSection === "overview" && (
               <OverviewSection
+                calendar={calendar}
                 apiKeyCount={apiKeys.length}
                 channelCount={channels.length}
                 credentialCount={credentials.length + claudeCredentials.length + antigravityCredentials.length + upstreamCredentials.length}
@@ -1586,6 +1589,7 @@ function SettingsSection({
 }
 
 function OverviewSection({
+  calendar,
   apiKeyCount,
   channelCount,
   credentialCount,
@@ -1594,6 +1598,7 @@ function OverviewSection({
   overviewError,
   onRefresh,
 }: {
+  calendar: string;
   apiKeyCount: number;
   channelCount: number;
   credentialCount: number;
@@ -1674,7 +1679,8 @@ function OverviewSection({
         />
       </div>
 
-      <UsageRankingCard />
+      {calendar ? <UsageRankingCard timeZone={calendar.slice(11)} today={calendar.slice(0, 10)} />
+        : <Skeleton className="h-72 rounded-xl" />}
 
       {overviewStats ? (
         <OverviewStatsCards overviewStats={overviewStats} />
@@ -1703,7 +1709,7 @@ function OverviewStatsCards({
   const hasOperationalData = overviewStats.totals.requestCount > 0;
   const topModels = overviewStats.byModel.slice(0, 5);
   const topApiKeys = overviewStats.byApiKey.slice(0, 5);
-  const recentDays = overviewStats.byDay.slice(0, 7);
+  const recentDays = usageDateWindow(overviewStats.byDay, OVERVIEW_TREND_DAYS).reverse();
 
   return (
     <>
@@ -8300,7 +8306,31 @@ function emptyDailyUsageRow(date: string): DailyUsageRow {
 }
 
 function todayDateKey() {
-  return new Date().toISOString().slice(0, 10);
+  return new Intl.DateTimeFormat("sv-SE", { dateStyle: "short" }).format(new Date());
+}
+
+function browserCalendar() {
+  return `${todayDateKey()}|${Intl.DateTimeFormat().resolvedOptions().timeZone}`;
+}
+
+function subscribeCalendar(update: () => void) {
+  // Timers may be suspended while the tab is hidden or the device sleeps.
+  let timer: number;
+  function check() {
+    update();
+    window.clearTimeout(timer);
+    const midnight = new Date();
+    midnight.setHours(24, 0, 0, 0);
+    timer = window.setTimeout(check, Math.min(60_000, Math.max(1, midnight.getTime() - Date.now())));
+  }
+  check();
+  window.addEventListener("focus", check);
+  document.addEventListener("visibilitychange", check);
+  return () => {
+    window.clearTimeout(timer);
+    window.removeEventListener("focus", check);
+    document.removeEventListener("visibilitychange", check);
+  };
 }
 
 function addUtcDays(dateKey: string, deltaDays: number) {

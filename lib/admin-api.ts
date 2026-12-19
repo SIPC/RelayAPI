@@ -664,9 +664,9 @@ export function logoutWebSession() {
 
 // fresh waits for a new computation instead of taking the server's last result.
 export function getOverview(options: { fresh?: boolean } = {}) {
-  return adminRequest<AdminOverviewStats>(
-    options.fresh ? "/api/admin/overview?fresh=1" : "/api/admin/overview",
-  );
+  const params = new URLSearchParams({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  if (options.fresh) params.set("fresh", "1");
+  return adminRequest<AdminOverviewStats>(`/api/admin/overview?${params}`);
 }
 
 export function getUsageRanking(input: { date: string; days: 1 | 7; timeZone: string }) {

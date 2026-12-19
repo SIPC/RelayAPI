@@ -2,6 +2,7 @@ import "server-only";
 
 import { getLogDb, getMainDb } from "@/src/server/db/sqlite";
 import { HttpError } from "@/src/server/http/errors";
+import { calendarDate, startOfDay, statisticsZone } from "@/src/server/services/statisticsTime";
 import type {
   UsageRankingHour, UsageRankingReport, UsageRankingRow, UsageRankingTokens,
 } from "@/src/shared/types/entities";
@@ -29,32 +30,39 @@ export async function getUsageRanking(
   input: { date?: string | null; days?: number; timeZone?: string | null },
   now = Date.now(),
 ): Promise<UsageRankingReport> {
-  const timeZone = input.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone });
-  } catch {
-    throw new HttpError(400, "invalid_time_zone", "Unknown time zone");
-  }
+  const timeZone = statisticsZone(input.timeZone);
+  const dateAt = calendarDate(timeZone);
   const days = input.days ?? 1;
   if (days !== 1 && days !== 7) throw new HttpError(400, "invalid_days", "days must be 1 or 7");
-  const today = localParts(now, timeZone).slice(0, 10);
+  const today = dateAt(now);
   const endDate = input.date || today;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || Number.isNaN(Date.parse(`${endDate}T00:00:00Z`))) {
     throw new HttpError(400, "invalid_date", "date must be YYYY-MM-DD");
   }
 
-  const dates = Array.from({ length: days }, (_, index) => addDays(endDate, index - days + 1));
+  const boundaries = Array.from({ length: days + 1 }, (_, index) =>
+    startOfDay(addDays(endDate, index - days + 1), dateAt));
   const groups: DayGroup[] = [];
-  for (const date of dates) {
-    groups.push(...await dayGroups(date, timeZone, date === today, now));
+  for (let i = 0; i < days; i++) {
+    groups.push(...await dayGroups(boundaries[i], boundaries[i + 1], now));
   }
 
-  const from = localMidnight(dates[0], timeZone);
-  const to = localMidnight(addDays(endDate, 1), timeZone);
-  const hours = new Map<string, UsageRankingHour>();
-  for (let at = from; at < to; at += HOUR) {
-    const hour = localParts(at, timeZone).slice(0, 13);
-    hours.set(hour, { hour, ...emptyTokens() });
+  const from = boundaries[0], to = boundaries[days];
+  const hours: UsageRankingHour[] = [];
+  const byQuarter = new Map<number, UsageRankingHour>();
+  const clock = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", hourCycle: "h23", timeZoneName: "longOffset" });
+  let previous = "";
+  // Iterate real instants so skipped hours disappear and both occurrences of
+  // a repeated hour keep their own requests, even on half-hour transitions.
+  for (let at = from; at < to; at += HOUR / 4) {
+    const parts = Object.fromEntries(clock.formatToParts(at).map(({ type, value }) => [type, value]));
+    const hour = `${dateAt(at)}T${parts.hour}`;
+    const key = hour + parts.timeZoneName;
+    if (key !== previous) {
+      hours.push({ hour, offset: parts.timeZoneName, ...emptyTokens() });
+      previous = key;
+    }
+    byQuarter.set(at, hours[hours.length - 1]);
   }
   const keyNames = new Map((getMainDb().prepare("SELECT id, name, prefix FROM api_keys").all() as
     Array<{ id: string; name: string; prefix: string }>).map((row) => [row.id, row]));
@@ -65,9 +73,7 @@ export async function getUsageRanking(
   for (const group of groups) {
     const tokens = groupTokens(group);
     addTokens(totals, tokens);
-    const hour = localParts(Date.parse(`${group.quarter}Z`), timeZone).slice(0, 13);
-    const hourRow = hours.get(hour);
-    if (hourRow) addTokens(hourRow, tokens);
+    addTokens(byQuarter.get(Date.parse(`${group.quarter}Z`))!, tokens);
     const key = keyNames.get(group.api_key_id);
     const model = group.model.trim() || "未知模型";
     addRow(byApiKey, group.api_key_id, key?.name || group.api_key_name || "未知 Key",
@@ -84,18 +90,18 @@ export async function getUsageRanking(
     timeZone,
     from: new Date(from).toISOString(),
     to: new Date(to).toISOString(),
-    availableSince: availableSince ? localParts(Date.parse(availableSince), timeZone).slice(0, 10) : null,
+    availableSince: availableSince ? dateAt(Date.parse(availableSince)) : null,
     priceWeights: PRICE_WEIGHTS,
     totals: { ...totals, weighted: Math.round(totals.weighted) },
-    hours: [...hours.values()].map((hour) => ({ ...hour, weighted: Math.round(hour.weighted) })),
+    hours: hours.map((hour) => ({ ...hour, weighted: Math.round(hour.weighted) })),
     byApiKey: ranked(byApiKey),
     byCredential: ranked(byCredential),
     byModel: ranked(byModel),
   };
 }
 
-async function dayGroups(date: string, timeZone: string, isToday: boolean, now: number) {
-  const cacheKey = `${timeZone}\u0000${date}`;
+async function dayGroups(from: number, to: number, now: number) {
+  const cacheKey = `${from}:${to}`;
   const cached = dayCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.groups;
   // Let relay requests run between the days of a 7-day ranking.
@@ -111,10 +117,9 @@ async function dayGroups(date: string, timeZone: string, isToday: boolean, now: 
     FROM request_logs INDEXED BY idx_request_logs_started
     WHERE started_at >= ? AND started_at < ? AND request_type <> 'models'
     GROUP BY quarter, 2, 4, model`)
-    .all(new Date(localMidnight(date, timeZone)).toISOString(),
-      new Date(localMidnight(addDays(date, 1), timeZone)).toISOString()) as DayGroup[];
+    .all(new Date(from).toISOString(), new Date(to).toISOString()) as DayGroup[];
   for (const [key, entry] of dayCache) if (entry.expiresAt <= now) dayCache.delete(key);
-  dayCache.set(cacheKey, { expiresAt: now + (isToday ? TODAY_TTL_MS : PAST_DAY_TTL_MS), groups });
+  dayCache.set(cacheKey, { expiresAt: now + (to > now ? TODAY_TTL_MS : PAST_DAY_TTL_MS), groups });
   return groups;
 }
 
@@ -177,33 +182,6 @@ function addTokens(target: UsageRankingTokens, add: UsageRankingTokens) {
   target.output += add.output;
   target.total += add.total;
   target.weighted += add.weighted;
-}
-
-const formatters = new Map<string, Intl.DateTimeFormat>();
-
-// "YYYY-MM-DDTHH:mm:ss" in the time zone.
-function localParts(at: number, timeZone: string) {
-  let formatter = formatters.get(timeZone);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", second: "2-digit",
-    });
-    formatters.set(timeZone, formatter);
-  }
-  const part = Object.fromEntries(formatter.formatToParts(at).map((item) => [item.type, item.value]));
-  return `${part.year}-${part.month}-${part.day}T${part.hour}:${part.minute}:${part.second}`;
-}
-
-function offsetAt(at: number, timeZone: string) {
-  return Date.parse(`${localParts(at, timeZone)}Z`) - Math.floor(at / 1000) * 1000;
-}
-
-// The UTC instant of 00:00 local time on date.
-function localMidnight(date: string, timeZone: string) {
-  const wall = Date.parse(`${date}T00:00:00Z`);
-  const guess = wall - offsetAt(wall, timeZone);
-  return wall - offsetAt(guess, timeZone);
 }
 
 function addDays(date: string, days: number) {

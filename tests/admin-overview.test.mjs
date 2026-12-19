@@ -19,7 +19,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context);
 } });
 
-const { appendRequestLog, appendRequestLogDetail, getAdminOverviewStats } = await import("../src/server/repositories/logs.ts");
+const { appendRequestLog, appendRequestLogDetail, getAdminOverviewStats, pruneRequestLogs } = await import("../src/server/repositories/logs.ts");
 const { getLogDb } = await import("../src/server/db/sqlite.ts");
 
 const day = (offset) => new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10);
@@ -122,4 +122,27 @@ test("a stale overview is served at once and recomputed; fresh waits for new dat
   log({ at: new Date().toISOString(), latencyMs: 5 });
   const fresh = await getAdminOverviewStats({ fresh: true, now: later + 120_000 });
   assert.equal(fresh.totals.requestCount, 2);
+});
+
+test("one prewarmed overview follows each browser's midnight, even for overlapping calls", async () => {
+  getLogDb().exec("DELETE FROM request_logs");
+  const date = day(1);
+  const now = Date.parse(`${date}T20:00:00Z`);
+  log({ at: `${date}T18:14:59.999Z`, latencyMs: 93, tokens: 400, timings: [stage("stream_first_token", 80)] });
+  log({ at: `${date}T18:15:00.000Z`, latencyMs: 17, tokens: 7, timings: [stage("stream_first_token", 5)] });
+  // Invalidate the previous fixture and warm without knowing the browser zone.
+  pruneRequestLogs({ summaryRetentionDays: 10, detailRetentionDays: 10 });
+  const warm = getAdminOverviewStats();
+  const [utc, east, west] = await Promise.all([warm,
+    getAdminOverviewStats({ now, timeZone: "Asia/Kathmandu", fresh: true }),
+    getAdminOverviewStats({ now, timeZone: "America/Los_Angeles", fresh: true })]);
+  assert.equal(utc.generatedAt, east.generatedAt);
+  assert.equal(east.generatedAt, west.generatedAt);
+  assert.deepEqual(east.byDay.map(d => [d.date, d.totalTokens, d.avgLatencyMs, d.p95FirstTokenLatencyMs]),
+    [[day(0), 7, 17, 5], [date, 400, 93, 80]]);
+  assert.equal(east.byApiKey[0].todayTokens, 7);
+  assert.equal(west.byApiKey[0].todayTokens, 407);
+  assert.deepEqual(west.byDay.map(d => [d.date, d.requestCount]), [[date, 2]]);
+  assert.deepEqual(await getAdminOverviewStats({ now, timeZone: "Asia/Kathmandu" }), east);
+  await assert.rejects(getAdminOverviewStats({ timeZone: "Mars/Base" }), /time zone/);
 });

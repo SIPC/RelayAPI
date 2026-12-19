@@ -104,3 +104,23 @@ test("rejects bad input", async () => {
   await assert.rejects(getUsageRanking({ date: "2026-12-10", days: 3, timeZone: "UTC" }, now), /days/);
   await assert.rejects(getUsageRanking({ date: "2026-12-10", days: 1, timeZone: "Mars/Base" }, now), /time zone/);
 });
+
+test("spring gap and fall fold use real New York hours and seven calendar days", async () => {
+  const timeZone = "America/New_York";
+  const spring = await getUsageRanking({ timeZone, date: "2026-03-08" }, now);
+  assert.equal(spring.hours.length, 23);
+  assert.equal(spring.hours[2].hour, "2026-03-08T03");
+  assert.equal((await getUsageRanking({ timeZone, date: "2026-03-09", days: 7 }, now)).hours.length, 167);
+  log({ at: "2026-11-01T03:59:59.999Z", key: "prev", prompt: 200 });
+  log({ at: "2026-11-01T05:30:00.000Z", key: "a", prompt: 11 });
+  log({ at: "2026-11-01T06:30:00.000Z", key: "b", prompt: 37 });
+  log({ at: "2026-11-02T05:00:00.000Z", key: "next", prompt: 300 });
+  const fall = await getUsageRanking({ timeZone, date: "2026-11-01" }, now);
+  assert.equal(fall.hours.length, 25);
+  assert.deepEqual(fall.hours.filter(h => h.requests).map(h => [h.hour, h.offset, h.total]),
+    [["2026-11-01T01", "GMT-04:00", 11], ["2026-11-01T01", "GMT-05:00", 37]]);
+  assert.equal(fall.totals.total, 48);
+  assert.equal((await getUsageRanking({ timeZone, date: "2026-11-01", days: 7 }, now)).hours.length, 169);
+  const utc = await getUsageRanking({ timeZone: "UTC", date: "2026-11-01" }, now);
+  assert.equal(utc.totals.total, 248);
+});

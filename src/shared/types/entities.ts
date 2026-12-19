@@ -581,6 +581,7 @@ export interface UsageRankingRow extends UsageRankingTokens {
 // hour is local to the report's time zone, as "YYYY-MM-DDTHH".
 export interface UsageRankingHour extends UsageRankingTokens {
   hour: string;
+  offset: string;
 }
 
 export interface UsageRankingReport {

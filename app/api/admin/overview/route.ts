@@ -10,8 +10,10 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   try {
     requireWebRequest(request);
-    const fresh = new URL(request.url).searchParams.get("fresh") === "1";
-    return Response.json(await getAdminOverviewStats({ fresh }));
+    const params = new URL(request.url).searchParams;
+    return Response.json(await getAdminOverviewStats({
+      fresh: params.get("fresh") === "1", timeZone: params.get("tz"),
+    }));
   } catch (error) {
     return errorToResponse(error);
   }

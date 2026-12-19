@@ -1,6 +1,7 @@
 import "server-only";
 
 import { getLogDb, getMainDb } from "@/src/server/db/sqlite";
+import { calendarDate, statisticsZone } from "@/src/server/services/statisticsTime";
 import { jsonStringify, randomId } from "@/src/server/services/crypto";
 import type { StageTimingEntry } from "@/src/server/http/stageTimer";
 import { QUOTA_SNAPSHOT_RETENTION_MS } from "@/src/server/repositories/quotaSnapshots";
@@ -24,9 +25,10 @@ const FIRST_TOKEN_SAMPLE_LIMIT = 500;
 
 // Next bundles this module separately for instrumentation.ts and each route,
 // so the cache lives on globalThis for the startup warm-up to reach the route.
+type OverviewSnapshot = Awaited<ReturnType<typeof computeAdminOverviewStats>>;
 const adminOverview = ((globalThis as { __relayAdminOverview?: {
-  cache: { expiresAt: number; value: AdminOverviewStats } | null;
-  pending: Promise<AdminOverviewStats> | null;
+  cache: OverviewSnapshot | null;
+  pending: Promise<OverviewSnapshot> | null;
 } }).__relayAdminOverview ??= { cache: null, pending: null });
 
 export interface RequestLogInput {
@@ -819,28 +821,38 @@ function requestLogWhere(input: RequestLogQueryInput) {
 // production-sized log, so once a result exists a caller gets it at once and a
 // stale one is recomputed in the background; fresh waits for a new result.
 export async function getAdminOverviewStats(
-  options: { fresh?: boolean; now?: number } = {},
+  options: { fresh?: boolean; now?: number; timeZone?: string | null } = {},
 ): Promise<AdminOverviewStats> {
+  const zone = statisticsZone(options.timeZone);
+  const now = options.now ?? Date.now();
+  const snapshot = await overviewSnapshot(now, options.fresh);
+  return snapshot.localize(zone, now);
+}
+
+async function overviewSnapshot(now: number, fresh = false) {
   const cached = adminOverview.cache;
-  if (cached && cached.expiresAt > (options.now ?? Date.now())) {
-    return cached.value;
+  if (cached && cached.expiresAt > now) {
+    return cached;
   }
   if (!adminOverview.pending) {
-    adminOverview.pending = computeAdminOverviewStats().finally(() => {
+    adminOverview.pending = computeAdminOverviewStats().then((snapshot) => {
+      adminOverview.cache = snapshot;
+      return snapshot;
+    }).finally(() => {
       adminOverview.pending = null;
     });
   }
-  if (cached && !options.fresh) {
+  if (cached && !fresh) {
     adminOverview.pending.catch(() => {});
-    return cached.value;
+    return cached;
   }
   return adminOverview.pending;
 }
 
-async function computeAdminOverviewStats(): Promise<AdminOverviewStats> {
+async function computeAdminOverviewStats() {
   const window = await scanOverviewWindow(overviewRecentStartedAt());
   const totals = getOverviewTotals(window.samples);
-  const value = {
+  const common = {
     generatedAt: new Date().toISOString(),
     totals,
     byApiKey: getApiKeyUsageStats(window),
@@ -849,13 +861,8 @@ async function computeAdminOverviewStats(): Promise<AdminOverviewStats> {
     byChannel: getGroupedUsageStats(window, "channel_id"),
     byCredential: getGroupedUsageStats(window, "credential_id"),
     byRequestType: getGroupedUsageStats(window, "request_type"),
-    byDay: getDailyUsageStats(window),
   };
-  adminOverview.cache = {
-    expiresAt: Date.now() + ADMIN_OVERVIEW_CACHE_TTL_MS,
-    value,
-  };
-  return value;
+  return localOverview(common, window.quarters);
 }
 
 const DEFAULT_CREDENTIAL_USAGE_WINDOW_SIZE = 50;
@@ -1061,7 +1068,6 @@ function getApiKeyUsageStats(window: OverviewWindow): ApiKeyUsageStatsRow[] {
   const { samples } = window;
   const rows = topUsageRows(window, "api_key_id");
   const keysById = apiKeysById();
-  const todayTokensByKey = todayTokensByApiKey();
   const stats = rows.map((row) => {
     const apiKeyId = nullableString(row.group_key);
     const keyRecord = apiKeyId ? keysById.get(apiKeyId) : undefined;
@@ -1076,7 +1082,6 @@ function getApiKeyUsageStats(window: OverviewWindow): ApiKeyUsageStatsRow[] {
       sample: samples.get(latencySampleKey("api_key_id", row.group_key)),
     });
     const tokenLimitDaily = keyRecord?.token_limit_daily ?? null;
-    const todayTokens = apiKeyId ? todayTokensByKey.get(apiKeyId) || 0 : 0;
     return {
       ...base,
       apiKeyId,
@@ -1086,11 +1091,8 @@ function getApiKeyUsageStats(window: OverviewWindow): ApiKeyUsageStatsRow[] {
       enabled:
         typeof keyRecord?.enabled === "number" ? keyRecord.enabled === 1 : null,
       tokenLimitDaily,
-      todayTokens,
-      tokenLimitUtilization:
-        tokenLimitDaily && tokenLimitDaily > 0
-          ? Math.round((todayTokens / tokenLimitDaily) * 100)
-          : null,
+      todayTokens: 0,
+      tokenLimitUtilization: null,
     };
   });
 
@@ -1099,7 +1101,6 @@ function getApiKeyUsageStats(window: OverviewWindow): ApiKeyUsageStatsRow[] {
     if (seenKeyIds.has(keyRecord.id)) {
       continue;
     }
-    const todayTokens = todayTokensByKey.get(keyRecord.id) || 0;
     const tokenLimitDaily = keyRecord.token_limit_daily;
     stats.push({
       ...emptyUsageStatsRow({
@@ -1112,11 +1113,8 @@ function getApiKeyUsageStats(window: OverviewWindow): ApiKeyUsageStatsRow[] {
       apiKeyName: keyRecord.name,
       enabled: keyRecord.enabled === 1,
       tokenLimitDaily,
-      todayTokens,
-      tokenLimitUtilization:
-        tokenLimitDaily && tokenLimitDaily > 0
-          ? Math.round((todayTokens / tokenLimitDaily) * 100)
-          : null,
+      todayTokens: 0,
+      tokenLimitUtilization: null,
     });
   }
 
@@ -1177,22 +1175,64 @@ function getGroupedUsageStats(
   );
 }
 
-function getDailyUsageStats(window: OverviewWindow): DailyUsageStatsRow[] {
-  const { samples } = window;
-  // ORDER BY date DESC LIMIT OVERVIEW_DAILY_WINDOW_DAYS.
-  const rows = [...window.groups.day.values()]
-    .sort((left, right) =>
-      String(right.date).localeCompare(String(left.date)),
-    )
-    .slice(0, OVERVIEW_DAILY_WINDOW_DAYS);
-  return rows.map((row) => {
+// Keep one neutral scan for startup and all concurrent visitors. Only the last
+// projection is memoized, so arbitrary zone names cannot grow the cache.
+function localOverview(common: Omit<AdminOverviewStats, "byDay">, quarters: OverviewWindow["quarters"]) {
+  let last: { zone: string; today: string; stats: AdminOverviewStats } | undefined;
+  return {
+    expiresAt: Date.now() + ADMIN_OVERVIEW_CACHE_TTL_MS,
+    localize(zone: string, now: number) {
+      const dateAt = calendarDate(zone);
+      const today = dateAt(now);
+      if (last?.zone === zone && last.today === today) return last.stats;
+      const days = new Map<string, DayBucket>();
+      // Newest first: missing timings still consume one of the 500 slots.
+      for (const [at, part] of quarters) {
+        const date = dateAt(at);
+        if (date > today) continue;
+        if (!days.has(date) && days.size === OVERVIEW_DAILY_WINDOW_DAYS) break;
+        const day = days.get(date) ?? emptyBucket();
+        days.set(date, day);
+        for (const field of bucketFields) day[field] += part[field];
+        day.latencies.push(...part.latencies.slice(0, LATENCY_SAMPLE_LIMIT - day.latencies.length));
+        day.firstTokens.push(...part.firstTokens.slice(0, FIRST_TOKEN_SAMPLE_LIMIT - day.firstTokens.length));
+        if (date === today) {
+          for (const [id, tokens] of part.keys) day.keys.set(id, (day.keys.get(id) ?? 0) + tokens);
+        }
+      }
+      const keys = days.get(today)?.keys;
+      const byApiKey = common.byApiKey.map((row) => {
+        const todayTokens = keys?.get(row.apiKeyId ?? "") ?? 0;
+        const tokenLimitUtilization = row.tokenLimitDaily
+          ? Math.round(todayTokens / row.tokenLimitDaily * 100) : null;
+        return { ...row, todayTokens, tokenLimitUtilization };
+      });
+      const stats = { ...common, byApiKey, byDay: getDailyUsageStats(days) };
+      last = { zone, today, stats };
+      return stats;
+    },
+  };
+}
+
+const bucketFields = ["request_count", "success_count", "error_count", "stream_count", "prompt_tokens",
+  "completion_tokens", "total_tokens", "cached_tokens", "total_latency_ms"] as const;
+type DayBucket = Record<typeof bucketFields[number], number> & {
+  latencies: number[]; firstTokens: (number | null)[]; keys: Map<string, number>;
+};
+
+function emptyBucket(): DayBucket {
+  return { request_count: 0, success_count: 0, error_count: 0, stream_count: 0, prompt_tokens: 0,
+    completion_tokens: 0, total_tokens: 0, cached_tokens: 0, total_latency_ms: 0,
+    latencies: [], firstTokens: [], keys: new Map() };
+}
+
+function getDailyUsageStats(days: Map<string, DayBucket>): DailyUsageStatsRow[] {
+  return [...days].map(([date, row]) => {
     const requestCount = numberValue(row.request_count);
     const totalTokens = numberValue(row.total_tokens);
     const cachedTokens = numberValue(row.cached_tokens);
-    const date = String(row.date || "");
-    const latencyStats = latencySampleStats(
-      samples.get(latencySampleKey("day", date)),
-    );
+    const latencyStats = latencySampleStats({ latencies: row.latencies,
+      firstTokens: row.firstTokens.filter((value) => value !== null), seen: requestCount });
     return {
       date,
       requestCount,
@@ -1204,7 +1244,7 @@ function getDailyUsageStats(window: OverviewWindow): DailyUsageStatsRow[] {
       totalTokens,
       cachedTokens,
       cacheHitRate: cacheHitRate(cachedTokens, numberValue(row.prompt_tokens)),
-      avgLatencyMs: Math.round(numberValue(row.avg_latency_ms)),
+      avgLatencyMs: Math.round(row.total_latency_ms / requestCount),
       ...latencyStats,
       avgTokensPerRequest: average(totalTokens, requestCount),
       tokensPerSecond: throughput(totalTokens, row.total_latency_ms),
@@ -1339,12 +1379,12 @@ const OVERVIEW_GROUPINGS = {
     group_key: textValue(row.request_type),
     group_label: textValue(row.request_type),
   }),
-  day: (row: LogRow) => ({ date: String(row.started_at).slice(0, 10) }),
 };
 
 type OverviewGrouping = keyof typeof OVERVIEW_GROUPINGS;
 
 interface OverviewWindow {
+  quarters: Map<number, DayBucket>;
   samples: LatencySamples;
   groups: Record<OverviewGrouping, Map<string, UsageAggregateRow>>;
 }
@@ -1359,6 +1399,7 @@ async function scanOverviewWindow(
   recentStartedAt: string,
 ): Promise<OverviewWindow> {
   const window: OverviewWindow = {
+    quarters: new Map(),
     samples: new Map(),
     groups: Object.fromEntries(
       Object.keys(OVERVIEW_GROUPINGS).map((grouping) => [grouping, new Map()]),
@@ -1414,7 +1455,6 @@ function addOverviewRow(window: OverviewWindow, row: LogRow) {
 
   const rowSamples = [
     latencySampleKey("all"),
-    latencySampleKey("day", String(row.started_at).slice(0, 10)),
     latencySampleKey("api_key_id", row.api_key_id),
     latencySampleKey("model", row.model),
     latencySampleKey("channel_id", row.channel_id),
@@ -1430,13 +1470,21 @@ function addOverviewRow(window: OverviewWindow, row: LogRow) {
     return sample;
   });
   const latency = numberValue(row.latency_ms);
+  const at = Math.floor(Date.parse(String(row.started_at)) / 900_000) * 900_000;
+  const part = window.quarters.get(at) ?? emptyBucket();
+  window.quarters.set(at, part);
+  addCounts(part, row);
+  const id = textValue(row.api_key_id);
+  part.keys.set(id, (part.keys.get(id) ?? 0) + numberValue(row.total_tokens));
+  if (part.latencies.length < LATENCY_SAMPLE_LIMIT) part.latencies.push(latency);
   // Parsing timings dominates the scan, so parse only while a group still
   // needs first-token samples.
-  const firstToken = rowSamples.some(
+  const firstToken = part.firstTokens.length < FIRST_TOKEN_SAMPLE_LIMIT || rowSamples.some(
     (sample) => sample.seen < FIRST_TOKEN_SAMPLE_LIMIT,
   )
     ? firstTokenLatencyFromTimings(row.stage_timings_json)
     : null;
+  if (part.firstTokens.length < FIRST_TOKEN_SAMPLE_LIMIT) part.firstTokens.push(firstToken);
   for (const sample of rowSamples) {
     if (sample.seen < LATENCY_SAMPLE_LIMIT) {
       sample.latencies.push(latency);
@@ -1475,16 +1523,7 @@ function addUsage(
     };
     aggregates.set(key, aggregate);
   }
-  const statusCode = numberValue(row.status_code);
-  aggregate.request_count += 1;
-  aggregate.success_count += statusCode >= 200 && statusCode < 400 ? 1 : 0;
-  aggregate.error_count += statusCode >= 400 ? 1 : 0;
-  aggregate.stream_count += numberValue(row.stream);
-  aggregate.prompt_tokens += numberValue(row.prompt_tokens);
-  aggregate.completion_tokens += numberValue(row.completion_tokens);
-  aggregate.total_tokens += numberValue(row.total_tokens);
-  aggregate.cached_tokens += numberValue(row.cached_tokens);
-  aggregate.total_latency_ms += numberValue(row.latency_ms);
+  addCounts(aggregate, row);
   aggregate.avg_latency_ms = aggregate.total_latency_ms / aggregate.request_count;
   const apiKeyName = nullableString(row.api_key_name);
   if (
@@ -1499,6 +1538,19 @@ function addUsage(
   if (startedAt > aggregate.last_request_at) {
     aggregate.last_request_at = startedAt;
   }
+}
+
+function addCounts(aggregate: Record<typeof bucketFields[number], number>, row: LogRow) {
+  const statusCode = numberValue(row.status_code);
+  aggregate.request_count += 1;
+  aggregate.success_count += statusCode >= 200 && statusCode < 400 ? 1 : 0;
+  aggregate.error_count += statusCode >= 400 ? 1 : 0;
+  aggregate.stream_count += numberValue(row.stream);
+  aggregate.prompt_tokens += numberValue(row.prompt_tokens);
+  aggregate.completion_tokens += numberValue(row.completion_tokens);
+  aggregate.total_tokens += numberValue(row.total_tokens);
+  aggregate.cached_tokens += numberValue(row.cached_tokens);
+  aggregate.total_latency_ms += numberValue(row.latency_ms);
 }
 
 // ORDER BY total_tokens DESC, request_count DESC LIMIT OVERVIEW_GROUP_LIMIT.
@@ -1596,21 +1648,6 @@ function apiKeysById() {
     token_limit_daily: number | null;
   }>;
   return new Map(rows.map((row) => [String(row.id), row]));
-}
-
-function todayTokensByApiKey() {
-  const today = new Date().toISOString().slice(0, 10);
-  const rows = getLogDb()
-    .prepare(
-      `SELECT api_key_id, COALESCE(SUM(total_tokens), 0) AS total_tokens
-       FROM usage_daily_buckets
-       WHERE bucket_date = ?
-       GROUP BY api_key_id`,
-    )
-    .all(today) as Array<{ api_key_id: string; total_tokens: number }>;
-  return new Map(
-    rows.map((row) => [String(row.api_key_id), numberValue(row.total_tokens)]),
-  );
 }
 
 function changedRows(result: { changes: number | bigint }) {
