@@ -115,16 +115,23 @@ export function listChannelRecords() {
   );
 }
 
-// Quota disclosure requires explicit bindings, even though an empty channel
-// allowlist permits OAuth generation. Do not select a route or mark it used.
+function oauthProviderForModel(model: string) {
+  return isAntigravityModelId(antigravityModelName(model)) ? "antigravity" : isClaudeModel(model) ? "claude" : "codex";
+}
+
+// Match OAuth access without selecting a route or hiding temporarily cooled accounts.
 export function listCodexQuotaCredentials(apiKey: RelayApiKeyContext) {
   const channels = listChannels().filter((channel) =>
     channel.provider === "codex" && channel.enabled && channel.status !== "disabled" &&
-    channel.capabilities.length > 0 && apiKey.channelAllowlist.includes(channel.id) &&
-    (apiKey.modelAllowlist.length === 0 || channel.modelAllowlist.length === 0 ||
-      apiKey.modelAllowlist.some((model) => modelMatchesAllowlist(
-        modelAllowlistCandidates("codex", model), channel.modelAllowlist,
-      ))),
+    channel.capabilities.length > 0 &&
+    (!apiKey.channelAllowlist.length || apiKey.channelAllowlist.includes(channel.id)) &&
+    ((!apiKey.modelAllowlist.length && !channel.modelAllowlist.length) ||
+      [...apiKey.modelAllowlist, ...channel.modelAllowlist].some((model) => {
+        if (oauthProviderForModel(model) !== "codex") return false;
+        const candidates = modelAllowlistCandidates("codex", model);
+        return (!apiKey.modelAllowlist.length || modelMatchesAllowlist(candidates, apiKey.modelAllowlist)) &&
+          (!channel.modelAllowlist.length || modelMatchesAllowlist(candidates, channel.modelAllowlist));
+      })),
   );
   const now = Date.now();
   return listCodexCredentials().filter((credential) =>
@@ -359,8 +366,7 @@ function selectRequestChannel(
 ): SelectedChannel {
   const model = cleanString(input.model);
   // Antigravity only serves Gemini, regardless of its catalog or persisted channel allowlist.
-  const antigravityModel = antigravityModelName(model);
-  const oauthProvider = isAntigravityModelId(antigravityModel) ? "antigravity" : isClaudeModel(model) ? "claude" : "codex";
+  const oauthProvider = oauthProviderForModel(model);
   const oauthModelCandidates = modelAllowlistCandidates(oauthProvider, model);
   const keyAllowsOAuth = input.apiKey.modelAllowlist.length === 0 || !model ||
     modelMatchesAllowlist(oauthModelCandidates, input.apiKey.modelAllowlist);
@@ -381,7 +387,7 @@ function selectRequestChannel(
     } else if (channel.provider === "antigravity") {
       // An empty allowlist means every model in the bound accounts' catalogs, like empty OAuth allowlists.
       // Allowlists match by standard name, so "gemini-4-argon" and "gemini-4-argon-high" are one model.
-      if (!isAntigravityModelId(antigravityModel) || (channel.modelAllowlist.length > 0 &&
+      if (oauthProvider !== "antigravity" || (channel.modelAllowlist.length > 0 &&
         !channel.modelAllowlist.some(allowed => antigravityStandardModel(allowed) === antigravityStandardModel(model)))) return false;
     } else {
       if (channel.provider !== oauthProvider) return false;

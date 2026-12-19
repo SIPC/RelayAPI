@@ -33,7 +33,7 @@
         });
       });
     });
-    if (!rows.length) throw new Error("额度暂无可用快照或未绑定 Codex 通道，请稍后重试或检查 Key 绑定");
+    if (!rows.length) throw new Error("额度暂无可用快照或没有可见的 Codex 凭据，请稍后重试或检查通道和模型权限");
     if (unknown) rows[0].extra += "；另有 " + unknown + " 项额度未知";
     return rows;
   }

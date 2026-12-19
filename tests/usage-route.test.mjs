@@ -152,7 +152,35 @@ test("key usage is private, rolling, and survives log pruning without Codex bind
   assert.equal(calls.length, 0);
 });
 
-test("only explicit bound channels disclose enabled Codex credentials, deduplicated without routing side effects", async () => {
+test("default OAuth quota respects channel, credential and model eligibility without selecting a route", async () => {
+  const a = credential(), b = credential(), disabled = credential({ enabled: false });
+  const first = channel([a, disabled], { modelAllowlist: ["gpt-6.1-sol"] });
+  channel([a]);
+  const second = channel([b], { modelAllowlist: ["gpt-6.2-sol"] });
+  channel([credential()], { enabled: false });
+  credential(); // An enabled credential outside every channel is not in the pool.
+  const key = createApiKey();
+  const result = await read(key);
+  assert.equal(result.selection, "default_oauth");
+  assert.equal(result.credentials.length, 2);
+  assert.equal(script.extractor(result).length, 4);
+  assert.equal(calls.length, 2);
+  assert.equal(getChannelById(first.id).lastUsedAt, null);
+  patchApiKey(key.id, { modelAllowlist: ["openai/gpt-6.1-sol(high)"] });
+  assert.equal((await read(key)).credentials.length, 1);
+  patchApiKey(key.id, { modelAllowlist: ["claude-sonnet-4-5"] });
+  assert.deepEqual((await read(key)).credentials, []);
+  patchApiKey(key.id, { modelAllowlist: [], channelAllowlist: [second.id] });
+  const restricted = await read(key);
+  assert.equal(restricted.selection, "bound_channels");
+  assert.equal(restricted.credentials.length, 1);
+  patchChannel(second.id, { enabled: false });
+  assert.deepEqual((await read(key)).credentials, [], "an unavailable binding never falls back to the pool");
+  patchApiKey(key.id, { channelAllowlist: [] });
+  assert.equal((await read(key)).credentials.length, 1);
+});
+
+test("explicit bindings restrict enabled Codex credentials, deduplicated without routing side effects", async () => {
   const a = credential(), b = credential(), hidden = credential(), disabled = credential({ enabled: false });
   const high = channel([a], { priority: 100, modelAllowlist: ["gpt-6.1-sol"] });
   const low = channel([a, b, disabled], { priority: 1, modelAllowlist: ["gpt-6.1-sol"] });
@@ -178,13 +206,12 @@ test("only explicit bound channels disclose enabled Codex credentials, deduplica
   const otherKey = createApiKey({ channelAllowlist: [high.id] });
   const other = await read(otherKey);
   assert.ok(!result.credentials.some(c => c.ref === other.credentials[0].ref), "aliases are Key-scoped");
-  assert.deepEqual((await read(createApiKey())).credentials, [], "empty allowlist does not reveal the OAuth pool");
   patchChannel(low.id, { credentialIds: [a.id] });
   patchChannel(high.id, { enabled: false });
   assert.equal((await read(key)).credentials.length, 1, "removed credentials are not disclosed from cache");
   updateCodexCredential(a.id, { enabled: false });
   assert.deepEqual((await read(key)).credentials, [], "disabled credentials withdraw visibility");
-  patchApiKey(key.id, { channelAllowlist: [] });
+  patchApiKey(key.id, { channelAllowlist: [off.id] });
   assert.deepEqual((await read(key)).credentials, [], "revocation ignores previously cached visibility");
 });
 
@@ -327,11 +354,12 @@ test("an overall exhausted flag does not fabricate missing per-window percentage
 
 test("binding revocation during an in-flight refresh is applied before responding", async () => {
   const { key } = fixture();
+  const replacement = channel([credential()]);
   let release;
   reply = () => new Promise(resolve => { release = resolve; });
   const pending = read(key);
   await new Promise(setImmediate);
-  patchApiKey(key.id, { channelAllowlist: [] });
+  patchApiKey(key.id, { channelAllowlist: [replacement.id] });
   release(wham());
   assert.deepEqual((await pending).credentials, []);
 });

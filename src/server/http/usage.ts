@@ -65,7 +65,9 @@ export async function handleUsage(request: Request) {
       }];
     });
     response = Response.json({
-      schema: "relay.codex-quota.v1", selection: "bound_channels", credentials,
+      schema: "relay.codex-quota.v1",
+      selection: currentKey.channelAllowlist.length ? "bound_channels" : "default_oauth",
+      credentials,
       keyUsage: getApiKeyUsage(currentKey.id),
     });
   } catch (error) {
