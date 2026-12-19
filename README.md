@@ -208,11 +208,34 @@ CODEX_USER_AGENT="codex-tui/0.179.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (cod
 清除管理台全局设置后，会回退到环境变量或内置默认值；清除凭据覆盖后，会使用当前全局 User-Agent。
 
 
-## CC Switch 的 Codex 上游额度查询
+## 查询当前 Key 用量与 Codex 上游额度
 
-`GET /v1/usage` 使用 `Authorization: Bearer <Relay Key>`，返回该 Key **明确绑定的通道所绑定的、已启用的 Codex OAuth 凭据**的 WHAM 额度。每份凭据分别提供 5 小时和每周窗口，不相加、不平均，不代表下一次请求一定选中的账号，也不是 Relay Key 的每日 Token 余额。
+`GET /v1/usage` 使用 `Authorization: Bearer <Relay Key>`。`keyUsage` 只统计当前鉴权 Key 在所有通道的用量，不能通过 `keyId`、`apiKeyId` 等参数切换 Key。没有绑定 Codex 通道也能查自己的用量，例如：
 
-### 配置步骤
+```json
+{
+  "schema": "relay.codex-quota.v1",
+  "selection": "bound_channels",
+  "credentials": [],
+  "keyUsage": {
+    "asOf": "2026-12-19T10:00:00.000Z",
+    "last24h": { "requestCount": 12, "totalTokens": 3500 },
+    "last7d": { "requestCount": 60, "totalTokens": 17000, "truncated": false },
+    "total": {
+      "requestCount": 85, "totalTokens": 24000,
+      "scope": "available_history", "firstRequestAt": "2026-12-10T09:00:00.000Z"
+    }
+  }
+}
+```
+
+按管理台概览口径统计已记录的请求，包含失败和零 Token 请求，Token 直接累加 `total_tokens`。查用量本身不计数。`last24h` 和 `last7d` 分别从 `asOf` 往前滚动 24 和 168 小时，按请求开始时间计算，包含起止时刻。若日志保留不足 7 天且窗口内有请求已归档，`last7d.truncated` 为 `true`，该窗口只含仍有日志的部分。
+
+`total` 是**可用历史累计**。`firstRequestAt` 是计入的最早请求时间，没有记录时为 `null`，计数为 0。升级前已清理的记录无法恢复，不能据此推算 Key 从创建至今的完整用量。升级后清理日志时会按 Key 保留请求数、Token 总数和首末时间，清理不会减少累计值。
+
+`credentials` 仍只展示该 Key 明确绑定通道中的已启用 Codex OAuth 凭据的 WHAM 额度。每份凭据分别提供 5 小时和每周窗口，不相加、不平均，不代表下一次请求一定选中的账号，也不是 Relay Key 的每日 Token 余额。
+
+### CC Switch 的 Codex 上游额度配置
 
 1. 在 Relay 管理台的 Codex 通道中绑定要展示的 OAuth 凭据。只看一个账号时，使用专用的单凭据通道；池模式可绑定多个凭据。
 2. 在 Relay API Key 的通道白名单里**明确勾选上述通道**。绑定即允许持有该 Key 的人查看这些凭据的账号整体额度；不另设开关。空通道白名单虽然可用于 OAuth 生成，但此查询返回空列表，不公开整个账号池。禁用通道/凭据、移除绑定立即撤回可见范围，Key 和通道的模型白名单无交集时也不展示；临时冷却的凭据仍列出并标记 `cooldown`。
@@ -230,7 +253,7 @@ CODEX_USER_AGENT="codex-tui/0.179.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (cod
 - `force`、`refresh`、`raw`、`credentialId` 等查询参数均不改变行为或权限。每次响应均 `Cache-Control: no-store`。缺失/无效 Key 返回 401，禁用/到期 Key 返回 403；有效 Key 无可见凭据返回 200 和空列表。Key 每日 Token 已耗尽或上游窗口已耗尽仍返回 200；生成接口原有额度限制不变。
 - 脚本逐个返回数值有效的窗口，部分未知时在说明中标明遗漏数量，全部未知时提示稍后重试/检查绑定。CC Switch 可能保留上次成功结果，请以每行的**快照时间**判断新鲜度；重置时间是说明文字，不承诺自动倒计时。
 
-WHAM 是上游账号整体额度，包含其他 Key、设备和官方客户端的消耗，不是这把 Relay Key 独占的额度或精确剩余 Token 数。此接口只服务 CC Switch 自定义用量查询，**不实现 Codex CLI 原生 `/status`**。CC Switch 自定义脚本由桌面端后端请求，不需要额外开放浏览器 CORS。
+WHAM 是上游账号整体额度，包含其他 Key、设备和官方客户端的消耗，不是这把 Relay Key 独占的额度或精确剩余 Token 数。现有 CC Switch 脚本只展示 `credentials`，忽略 `keyUsage`。此接口**不实现 Codex CLI 原生 `/status`**。CC Switch 自定义脚本由桌面端后端请求，不需要额外开放浏览器 CORS。
 
 本地回归：`node --test tests/usage-route.test.mjs`（临时 SQLite、合成凭据、模拟 WHAM，同时执行完整脚本）。脚本契约基于 CC Switch 4.0.37 的实现；实际安装版本的桌面展示和真实账号额度应在获准部署后联调。
 

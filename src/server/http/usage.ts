@@ -3,6 +3,7 @@ import "server-only";
 import { createHmac } from "node:crypto";
 import { getEncryptionSecret } from "@/src/server/config/env";
 import { errorToResponse } from "@/src/server/http/errors";
+import { getApiKeyUsage } from "@/src/server/repositories/logs";
 import { authenticateRelayRequest } from "@/src/server/services/apiKeys";
 import { listCodexQuotaCredentials } from "@/src/server/services/channels";
 import { CODEX_QUOTA_FRESH_MS, getCodexQuota } from "@/src/server/services/codexQuota";
@@ -63,7 +64,10 @@ export async function handleUsage(request: Request) {
         }),
       }];
     });
-    response = Response.json({ schema: "relay.codex-quota.v1", selection: "bound_channels", credentials });
+    response = Response.json({
+      schema: "relay.codex-quota.v1", selection: "bound_channels", credentials,
+      keyUsage: getApiKeyUsage(currentKey.id),
+    });
   } catch (error) {
     response = errorToResponse(error, { operation: "relay.usage" });
   }

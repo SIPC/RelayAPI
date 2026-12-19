@@ -31,7 +31,7 @@ const { getChannelById } = await import("../src/server/repositories/channels.ts"
 const { upsertCodexCredential, getCodexCredentialById, updateCodexCredential } = await import("../src/server/repositories/codexCredentials.ts");
 const { getCodexQuota, WHAM_USAGE_URL } = await import("../src/server/services/codexQuota.ts");
 const { getCodexQuotaCacheByCredentialId, upsertCodexQuotaCache } = await import("../src/server/repositories/quota.ts");
-const { appendUsageRecord } = await import("../src/server/repositories/logs.ts");
+const { appendRequestLog, appendUsageRecord, pruneRequestLogs } = await import("../src/server/repositories/logs.ts");
 const { getMainDb, getLogDb } = await import("../src/server/db/sqlite.ts");
 const scriptSource = fs.readFileSync(new URL("../docs/cc-switch-usage.js", import.meta.url), "utf8");
 const script = vm.runInNewContext(scriptSource);
@@ -106,6 +106,47 @@ after(() => {
   assert.equal(path.dirname(path.resolve(dataDir)), path.resolve(os.tmpdir()));
   assert.ok(path.basename(dataDir).startsWith("relay-usage-route-"));
   fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+test("key usage is private, rolling, and survives log pruning without Codex bindings", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const key = createApiKey(), other = createApiKey();
+  const day = 86_400_000;
+  const log = (owner, age, tokens) => appendRequestLog({
+    apiKeyId: owner.id, startedAt: new Date(now - age).toISOString(),
+    method: "POST", path: "/v1/messages", requestType: "messages", stream: false,
+    statusCode: tokens ? 200 : 500, latencyMs: 1,
+    usage: { promptTokens: tokens, completionTokens: 0, totalTokens: tokens, cachedTokens: 0 },
+  });
+  assert.deepEqual((await read(key)).keyUsage.total,
+    { requestCount: 0, totalTokens: 0, scope: "available_history", firstRequestAt: null });
+  log(other, 0, 900);
+  log(other, 12 * day, 800);
+  log(key, -1, 700);
+  log(key, 0, 0);
+  log(key, day, 2);
+  log(key, day + 1, 4);
+  log(key, 7 * day, 8);
+  log(key, 7 * day + 1, 16);
+  log(key, 12 * day, 32);
+  const result = await read(key, `?apiKeyId=${other.id}&keyId=${other.id}`);
+  assert.deepEqual(result.credentials, []);
+  assert.deepEqual(result.keyUsage, {
+    asOf: "2026-11-21T10:00:00.000Z",
+    last24h: { requestCount: 2, totalTokens: 2 },
+    last7d: { requestCount: 4, totalTokens: 14, truncated: false },
+    total: { requestCount: 6, totalTokens: 62, scope: "available_history", firstRequestAt: "2026-11-09T10:00:00.000Z" },
+  });
+  for (const days of [10, 7, 7]) {
+    pruneRequestLogs({ summaryRetentionDays: days, detailRetentionDays: 1 });
+    assert.deepEqual((await read(key)).keyUsage, result.keyUsage);
+  }
+  assert.equal((await read(other)).keyUsage.total.totalTokens, 1700);
+  pruneRequestLogs({ summaryRetentionDays: 1, detailRetentionDays: 1 });
+  const short = (await read(key)).keyUsage;
+  assert.equal(short.last7d.truncated, true);
+  assert.deepEqual(short.total, result.keyUsage.total);
+  assert.equal(calls.length, 0);
 });
 
 test("only explicit bound channels disclose enabled Codex credentials, deduplicated without routing side effects", async () => {

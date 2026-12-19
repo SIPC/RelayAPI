@@ -805,6 +805,16 @@ function migrateLogDb(db: DatabaseSync) {
       CREATE INDEX IF NOT EXISTS idx_quota_snapshots_last_at ON quota_snapshots(last_at);
     `);
   });
+
+  applyMigration(db, "010_api_key_usage_archive", `
+    CREATE TABLE api_key_usage_archive (
+      api_key_id TEXT PRIMARY KEY,
+      first_at TEXT NOT NULL,
+      last_at TEXT NOT NULL,
+      request_count INTEGER NOT NULL,
+      total_tokens INTEGER NOT NULL
+    ) STRICT;
+  `);
 }
 
 function addColumnIfMissing(
