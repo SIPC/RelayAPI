@@ -129,6 +129,14 @@ for (const code of ["EAI_AGAIN", "ETIMEDOUT"]) {
   });
 }
 
+test("proxiedFetch can replay a JSON Blob after a DNS failure", async (t) => {
+  const seen = stubFetch(t, [fetchFailed("EAI_AGAIN"), new Response("ok")]);
+  const body = new Blob(['{"text":"', '你好', '"}'], { type: "application/json" });
+  await proxiedFetch("https://x.test/", { method: "POST", body }, null);
+  assert.equal(seen.length, 2);
+  for (const { init } of seen) assert.equal(await init.body.text(), '{"text":"你好"}');
+});
+
 test("proxiedFetch gives up after the single retry", async (t) => {
   const seen = stubFetch(t, [fetchFailed("EAI_AGAIN"), fetchFailed("EAI_AGAIN"), new Response("never")]);
   await assert.rejects(proxiedFetch("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }, null), (e) => e.cause.code === "EAI_AGAIN");

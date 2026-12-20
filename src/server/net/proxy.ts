@@ -71,7 +71,8 @@ async function fetchWithDnsRetry(url: string, init: RequestInit): Promise<Respon
 }
 
 function isReplayableBody(body: RequestInit["body"]) {
-  return body == null || typeof body === "string" || body instanceof Uint8Array || body instanceof ArrayBuffer || body instanceof URLSearchParams;
+  return body == null || typeof body === "string" || body instanceof Blob ||
+    body instanceof Uint8Array || body instanceof ArrayBuffer || body instanceof URLSearchParams;
 }
 
 function hasErrorCode(error: unknown, codes: Set<string>, depth = 0): boolean {

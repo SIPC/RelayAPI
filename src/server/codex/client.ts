@@ -180,43 +180,43 @@ export async function codexFetch(
       };
     }
   }
-  const response =
-    (await input.timing?.timeAsync("upstream_fetch", "上游 Fetch", () =>
-      proxiedFetch(
-        url,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(upstreamPayload),
-          signal: AbortSignal.timeout(
-            input.stream
-              ? serverConfig.streamRequestTimeoutMs
-              : serverConfig.requestTimeoutMs,
-          ),
-        },
-        proxy,
-      ),
-    )) ??
-    (await proxiedFetch(
-      url,
-      {
-        method: "POST",
-        headers,
-        body: JSON.stringify(upstreamPayload),
-        signal: AbortSignal.timeout(
-          input.stream
-            ? serverConfig.streamRequestTimeoutMs
-            : serverConfig.requestTimeoutMs,
-        ),
-      },
-      proxy,
-    ));
+  const send = () => proxiedFetch(url, {
+    method: "POST",
+    headers,
+    body: codexJsonBody(upstreamPayload),
+    signal: AbortSignal.timeout(input.stream ? serverConfig.streamRequestTimeoutMs : serverConfig.requestTimeoutMs),
+  }, proxy);
+  const response = input.timing
+    ? await input.timing.timeAsync("upstream_fetch", "上游 Fetch", send)
+    : await send();
   return {
     response: withAccountQuotaHeaders(response, "codex", credential.id),
     credential,
     upstreamPayload,
     upstreamRequestHeaders: headers,
   };
+}
+
+// Keep large strings out of the envelope: a single non-Latin-1 character would
+// otherwise widen every inline base64 image to two bytes per character in V8.
+function codexJsonBody(payload: Record<string, unknown>) {
+  const marker = "\0relay-large-string";
+  const values: string[] = [];
+  const envelope = JSON.stringify(payload, (_, value) => {
+    if (typeof value !== "string" || value.length < 64 * 1024) return value;
+    values.push(value);
+    return marker;
+  });
+  if (!values.length) return envelope;
+
+  const sections = envelope.split(JSON.stringify(marker), values.length + 2);
+  // A caller may have used the marker as a literal key or value.
+  if (sections.length !== values.length + 1) return JSON.stringify(payload);
+  const parts: string[] = [sections[0]];
+  for (const [i, value] of values.entries()) {
+    parts.push(JSON.stringify(value), sections[i + 1]);
+  }
+  return new Blob(parts, { type: "application/json" });
 }
 
 export async function codexJson(
@@ -327,7 +327,7 @@ export function prepareCodexPayloadForUpstream(
   if (!isRecord(payload)) {
     return {};
   }
-  const upstreamPayload = cloneJsonObject(payload);
+  const upstreamPayload = { ...payload };
   const promptCacheKey = resolveCodexPromptCacheKey(
     upstreamPayload,
     options.promptCacheKey,
@@ -486,7 +486,8 @@ export function normalizeResponsesPayload(
   inputPayload: unknown,
   input: { stream: boolean; defaultModel?: string } = { stream: true },
 ) {
-  const payload = cloneJsonObject(inputPayload);
+  // Share read-only message content (including inline images) across both transforms.
+  const payload = { ...recordValue(inputPayload) };
   payload.model =
     payload.model || input.defaultModel || serverConfig.codexDefaultModel;
   payload.stream = Boolean(input.stream);

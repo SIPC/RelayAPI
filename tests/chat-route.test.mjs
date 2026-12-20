@@ -215,6 +215,27 @@ test("Chat and Responses accept declared JSON bodies up to 100 MiB and reject la
   }
 });
 
+test("Codex Responses preserves multiple large image and text fields in UTF-8 JSON", async () => {
+  mode = "normal";
+  const { key, model } = setup("codex");
+  const image = "data:image/png;base64," + "aB+/".repeat(20000) + "QQ==";
+  for (const marker of ["中文 🌍", "\0relay-large-string"]) {
+    const input = [{ role: "user", content: [
+      { type: "input_text", text: marker },
+      { type: "input_image", image_url: image },
+      { type: "input_text", text: "x".repeat(65535) + "\n\"\\🎨\ud800" },
+      { type: "input_image", image_url: "data:image/jpeg;base64," + "AQID".repeat(17000) },
+    ] }];
+    const response = await handleResponses(request(key, { model, input, stream: true }, "/v1/responses",
+      { "session-id": "synthetic-large-input" }));
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /response.completed/);
+    const call = calls.at(-1);
+    assert.deepEqual(call.payload.input, input);
+    assert.equal(Number(call.headers["content-length"]), Buffer.byteLength(JSON.stringify(call.payload)));
+  }
+});
+
 test("Claude model aliases route and normalize across JSON, SSE and token counting", async () => {
   mode = "normal";
   const { channel, key } = setup("claude", "claude-opus-5-5");

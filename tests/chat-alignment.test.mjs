@@ -80,6 +80,25 @@ test("OAI defaults do not request summaries; explicit effort and visibility are 
   assert.equal(build({ reasoning_effort: "high", include_reasoning: false }).reasoning.summary, undefined);
   assert.equal(build({ reasoning: { effort: "high", summary: "concise" } }).reasoning.summary, "concise");
 });
+test("Responses shares inline images without rewriting the original session or tools", async () => {
+  const { applySessionInstructions } = await import("../src/server/codex/session.ts");
+  const image = { type: "input_image", image_url: "data:image/png;base64,QUJD" };
+  const source = {
+    model: "gpt-6.3-astra", instructions: "Answer briefly",
+    client_metadata: { cpa_session_instructions: "start", other: "keep" },
+    input: [{ role: "user", content: [image] }], tools: [{ type: "web_search_preview" }],
+  };
+  const original = structuredClone(source);
+  const normalized = codex.normalizeResponsesPayload(source);
+  applySessionInstructions(normalized, source, new Headers({ "session-id": "image-test" }), "caller");
+  const upstream = codex.prepareCodexPayloadForUpstream(normalized);
+  assert.deepEqual(source, original);
+  assert.deepEqual(upstream.client_metadata, { other: "keep" });
+  assert.equal(upstream.input[0].role, "developer");
+  assert.equal(upstream.input[1].content[0], image);
+  assert.equal(normalized.tools[0].type, "web_search_preview");
+  assert.equal(upstream.tools[0].type, "web_search");
+});
 test("OAI Responses retains requested search sources and removes unsupported fields", () => {
   const payload = codex.prepareCodexPayloadForUpstream(codex.normalizeResponsesPayload({
     model: "gpt-6.1-sol", input: "Hi", temperature: 0.5, top_p: 0.8,

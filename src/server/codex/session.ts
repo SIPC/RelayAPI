@@ -56,8 +56,10 @@ export function applySessionInstructions(payload: Json, source: Json, headers: H
   const metadata = object(payload.client_metadata);
   const mode = metadata.cpa_session_instructions;
   if (mode === undefined) return;
-  delete metadata.cpa_session_instructions;
-  if (!Object.keys(metadata).length) delete payload.client_metadata;
+  const remaining = { ...metadata };
+  delete remaining.cpa_session_instructions;
+  if (Object.keys(remaining).length) payload.client_metadata = remaining;
+  else delete payload.client_metadata;
   if (transport === "compact") return;
   if (source.previous_response_id && transport !== "websocket") {
     throw new HttpError(409, "previous_response_not_found", "Send full input when reusing instructions over HTTP");

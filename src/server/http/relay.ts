@@ -246,7 +246,6 @@ export async function handleOpenAIResponses(request: Request) {
         requestType: "responses",
         fallbackContentType: "text/event-stream; charset=utf-8",
         requestBody: input,
-        forwardedBody: payload,
         timing,
       });
     }
@@ -1613,7 +1612,6 @@ async function handleRawCodexProxy(
         requestType: input.requestType,
         fallbackContentType: "text/event-stream; charset=utf-8",
         requestBody: rawPayload,
-        forwardedBody: payload,
         exposeUpstreamErrors: input.exposeUpstreamErrors,
         timing,
       });
@@ -1703,7 +1701,6 @@ async function forwardCodexStream(input: {
   requestType: string;
   fallbackContentType: string;
   requestBody?: unknown;
-  forwardedBody?: unknown;
   exposeUpstreamErrors?: boolean;
   promptCacheKey?: string | null;
   socket?: CodexSocket;
@@ -1768,69 +1765,57 @@ async function forwardCodexStream(input: {
   }
   const fullLog = getFullRequestLoggingSetting();
   const upstreamCapture = createTextCapture();
+  // Stream callbacks can outlive the upload by minutes. Don't capture input or its payload.
+  const { channel, timing } = input;
+  const logContext = {
+    request: input.request,
+    startedAt: input.startedAt,
+    start: input.start,
+    apiKey: input.apiKey,
+    channel,
+    credentialEmail: credential.email,
+    requestType: input.requestType,
+    stream: true,
+    model,
+    requestBody: fullLog ? input.requestBody : undefined,
+    forwardedBody: fullLog ? upstreamPayload : undefined,
+    forwardedHeaders: upstreamRequestHeaders,
+    upstreamHeaders: response.headers,
+    timing,
+  };
   const body = response.body
     ? createCodexUsageMeterStream(
-        tapStream(
-          response.body,
-          fullLog ? upstreamCapture : null,
-          input.timing,
-        ),
+        tapStream(response.body, fullLog ? upstreamCapture : null, timing),
         {
           replay: input.replay,
           onCompleted: (usage) => {
-            recordChannelSuccess(input.channel);
+            recordChannelSuccess(channel);
             appendSuccessLog({
-              request: input.request,
-              startedAt: input.startedAt,
-              start: input.start,
-              apiKey: input.apiKey,
-              channel: input.channel,
-              credentialEmail: credential.email,
-              requestType: input.requestType,
-              stream: true,
-              model,
+              ...logContext,
               statusCode: response.status,
               usage,
-              requestBody: input.requestBody,
-              forwardedBody: upstreamPayload,
-              forwardedHeaders: upstreamRequestHeaders,
-              upstreamHeaders: response.headers,
               upstreamBody: upstreamCapture.text,
-              timing: input.timing,
             });
           },
           onError: (error, usage) => {
             const message =
               error instanceof Error ? error.message : String(error);
-            recordChannelFailure(input.channel, {
+            recordChannelFailure(channel, {
               statusCode: 502,
               message,
             });
             appendSuccessLog({
-              request: input.request,
-              startedAt: input.startedAt,
-              start: input.start,
-              apiKey: input.apiKey,
-              channel: input.channel,
-              credentialEmail: credential.email,
-              requestType: input.requestType,
-              stream: true,
-              model,
+              ...logContext,
               statusCode: 502,
               usage,
               errorCode: "stream_error",
               errorMessage: message.slice(0, 500),
-              requestBody: input.requestBody,
-              forwardedBody: upstreamPayload,
-              forwardedHeaders: upstreamRequestHeaders,
-              upstreamHeaders: response.headers,
               upstreamBody: upstreamCapture.text,
               error,
-              timing: input.timing,
             });
           },
           onFirstToken: () => {
-            input.timing?.mark("stream_first_token", "收到首字输出");
+            timing?.mark("stream_first_token", "收到首字输出");
           },
         },
       )
