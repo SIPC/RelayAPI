@@ -4,6 +4,8 @@ import { withAccountQuotaHeaders } from "@/src/server/http/accountQuota";
 import { HttpError } from "@/src/server/http/errors";
 
 import crypto from "node:crypto";
+import { pipeline } from "node:stream/promises";
+import { constants, createZstdCompress } from "node:zlib";
 import { serverConfig } from "@/src/server/config/env";
 import { parseCodexSseFrames } from "@/src/server/codex/sse";
 import type { CodexSocket } from "@/src/server/codex/websocket";
@@ -180,12 +182,25 @@ export async function codexFetch(
       };
     }
   }
-  const send = () => proxiedFetch(url, {
-    method: "POST",
-    headers,
-    body: codexJsonBody(upstreamPayload),
-    signal: AbortSignal.timeout(input.stream ? serverConfig.streamRequestTimeoutMs : serverConfig.requestTimeoutMs),
-  }, proxy);
+  const json = codexJsonParts(upstreamPayload);
+  let compressed: Blob | undefined;
+  if (url === "https://chatgpt.com/backend-api/codex/responses" && json.estimatedBytes >= 1024 * 1024) {
+    compressed = input.timing
+      ? await input.timing.timeAsync("compress_zstd", "压缩上游请求", () => compressJson(json.parts()))
+      : await compressJson(json.parts());
+  }
+  const send = async () => {
+    const signal = AbortSignal.timeout(input.stream ? serverConfig.streamRequestTimeoutMs : serverConfig.requestTimeoutMs);
+    const post = (body: string | Blob) => proxiedFetch(url, { method: "POST", headers, body, signal }, proxy);
+    if (compressed) {
+      headers["Content-Encoding"] = "zstd";
+      const result = await post(compressed);
+      if (result.status !== 400 && result.status !== 415) return result;
+      await result.body?.cancel();
+      delete headers["Content-Encoding"];
+    }
+    return post(json.plain());
+  };
   const response = input.timing
     ? await input.timing.timeAsync("upstream_fetch", "上游 Fetch", send)
     : await send();
@@ -199,7 +214,7 @@ export async function codexFetch(
 
 // Keep large strings out of the envelope: a single non-Latin-1 character would
 // otherwise widen every inline base64 image to two bytes per character in V8.
-function codexJsonBody(payload: Record<string, unknown>) {
+function codexJsonParts(payload: Record<string, unknown>) {
   const marker = "\0relay-large-string";
   const values: string[] = [];
   const envelope = JSON.stringify(payload, (_, value) => {
@@ -207,16 +222,49 @@ function codexJsonBody(payload: Record<string, unknown>) {
     values.push(value);
     return marker;
   });
-  if (!values.length) return envelope;
-
-  const sections = envelope.split(JSON.stringify(marker), values.length + 2);
+  const sections = values.length ? envelope.split(JSON.stringify(marker), values.length + 2) : [envelope];
   // A caller may have used the marker as a literal key or value.
-  if (sections.length !== values.length + 1) return JSON.stringify(payload);
-  const parts: string[] = [sections[0]];
-  for (const [i, value] of values.entries()) {
-    parts.push(JSON.stringify(value), sections[i + 1]);
+  if (sections.length !== values.length + 1) {
+    sections.length = 1;
+    sections[0] = JSON.stringify(payload);
+    values.length = 0;
   }
-  return new Blob(parts, { type: "application/json" });
+  function* parts() {
+    yield sections[0];
+    for (const [i, value] of values.entries()) {
+      yield '"';
+      for (let start = 0; start < value.length;) {
+        let end = Math.min(start + 512 * 1024, value.length);
+        // Don't split a surrogate pair into two separately escaped JSON strings.
+        if (end < value.length && value.codePointAt(end - 1)! > 0xffff) end++;
+        const chunk = value.slice(start, end);
+        // Base64 and other strings without JSON escapes need no second copy.
+        yield /[\p{Cc}"\\\p{Cs}]/u.test(chunk) ? JSON.stringify(chunk).slice(1, -1) : chunk;
+        start = end;
+      }
+      yield '"';
+      yield sections[i + 1];
+    }
+  }
+  return {
+    estimatedBytes: values.reduce((size, value) => size + Buffer.byteLength(value), Buffer.byteLength(envelope)),
+    parts,
+    plain: () => values.length ? new Blob([...parts()], { type: "application/json" }) : sections[0],
+  };
+}
+
+async function compressJson(parts: Iterable<string>) {
+  const encoder = createZstdCompress({
+    chunkSize: 512 * 1024,
+    params: { [constants.ZSTD_c_compressionLevel]: 1 },
+  });
+  // Stream into a replayable body without joining the entire UTF-8 input first.
+  const chunks: Blob[] = [];
+  await pipeline(parts, encoder, async (source) => {
+    for await (const chunk of source) chunks.push(new Blob([chunk]));
+  });
+  const body = new Blob(chunks, { type: "application/json" });
+  return body.size < encoder.bytesWritten ? body : undefined;
 }
 
 export async function codexJson(

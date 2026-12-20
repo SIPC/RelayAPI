@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
 import { after, test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { zstdCompressSync } from "node:zlib";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { WebSocket, WebSocketServer } from "ws";
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-chat-route-"));
@@ -236,6 +236,86 @@ test("Codex Responses preserves multiple large image and text fields in UTF-8 JS
   }
 });
 
+test("Codex compresses only large official uploads and replays rejected JSON once byte for byte", async (t) => {
+  const { key, model, channel } = setup("codex");
+  const text = "x".repeat(512 * 1024 - 1) + "🎨\n\"\\\ud800\u0000";
+  const input = [{ role: "user", content: [
+    { type: "input_text", text },
+    { type: "input_image", image_url: "data:image/png;base64," + "aB+/".repeat(256 * 1024) },
+  ] }];
+  const seen = [];
+  const statuses = [200, 200, 200, 415, 200, 400, 400, 503];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const encoded = new Headers(init.headers).get("content-encoding");
+    const wire = Buffer.from(await new Response(init.body).arrayBuffer());
+    const body = encoded === "zstd" ? zstdDecompressSync(wire) : wire;
+    seen.push({ encoded, body, size: wire.length });
+    const status = statuses.shift();
+    if (status !== 200) return new Response("rejected", { status });
+    return new Response('data: {"type":"response.completed","response":{"output":[]}}\n\n');
+  });
+  const send = async (content = input) => {
+    const result = await handleResponses(request(key, { model, input: content, stream: true },
+      "/v1/responses", { "session-id": "large-encode" }));
+    await result.text();
+    return result.status;
+  };
+  assert.equal(await send(), 200); // Custom endpoint.
+  patchChannel(channel.id, { baseUrl: "https://chatgpt.com/backend-api/codex" });
+  assert.equal(await send("small"), 200);
+  assert.equal(await send(), 200);
+  assert.equal(await send(), 200);
+  assert.equal(await send(), 400);
+  assert.equal(await send(), 503);
+  assert.deepEqual(seen.map(x => x.encoded), [null, null, "zstd", "zstd", null, "zstd", null, "zstd"]);
+  assert.deepEqual(JSON.parse(seen[2].body).input, input);
+  assert.ok(seen[2].size < seen[2].body.length);
+  for (const entry of seen.slice(2)) assert.ok(entry.body.equals(seen[0].body));
+});
+
+test("Responses queues large uploads FIFO before reading, bypasses small requests and frees aborted slots", async () => {
+  mode = "normal";
+  const { key, model } = setup("codex");
+  const large = { "content-length": String(16 * 1024 * 1024) };
+  const make = (input, headers = large) => request(key, { model, input, stream: true }, "/v1/responses", headers);
+  const controller = new AbortController();
+  let unblock;
+  const held = handleResponses(new Request("http://relay.invalid/v1/responses", {
+    method: "POST", headers: { ...large, authorization: "Bearer " + key.key }, duplex: "half",
+    body: new ReadableStream({ start(c) { unblock = () => c.close(); } }),
+  }));
+  const canceled = handleResponses(new Request(make("canceled"), { signal: controller.signal }));
+  const first = make("first");
+  const queued = handleResponses(first);
+  const rejected = await handleResponses(make("overflow"));
+  assert.equal(rejected.status, 429);
+  assert.equal(rejected.headers.get("retry-after"), "15");
+  const expanded = Buffer.alloc(16 * 1024 * 1024, 32);
+  for (const compressed of [false, true]) {
+    const body = compressed ? zstdCompressSync(expanded) : expanded;
+    const headers = new Headers({ authorization: "Bearer " + key.key });
+    if (compressed) {
+      headers.set("content-encoding", "zstd");
+      headers.set("content-length", String(body.length));
+    }
+    const result = await handleResponses(new Request("http://relay.invalid/v1/responses", { method: "POST", headers, body }));
+    assert.equal(result.status, 429);
+  }
+  assert.equal(first.bodyUsed, false);
+  controller.abort();
+  assert.equal((await canceled).status, 499);
+  const last = handleResponses(make("last"));
+  const small = await handleResponses(make("small", {}));
+  assert.equal(small.status, 200);
+  await small.text();
+  assert.equal(first.bodyUsed, false);
+  unblock();
+  assert.equal((await held).status, 400);
+  const results = await Promise.all([queued, last]);
+  for (const result of results) assert.match(await result.text(), /response.completed/);
+  assert.deepEqual(calls.slice(-3).map(call => call.payload.input[0].content[0].text), ["small", "first", "last"]);
+});
+
 test("Claude model aliases route and normalize across JSON, SSE and token counting", async () => {
   mode = "normal";
   const { channel, key } = setup("claude", "claude-opus-5-5");
@@ -343,6 +423,30 @@ test("Chat cache key follows the first user input, not the latest turn or the wh
   assert.equal(await send("one", [{ role: "assistant", content: "ok" }, { role: "user", content: "two" }]), first);
   assert.notEqual(await send("two"), first);
   assert.equal(await send("one", [], { "session-id": "explicit" }), "explicit");
+});
+
+test("Responses preserves UTF-8 across chunked and Zstd decode boundaries", async () => {
+  mode = "normal";
+  const { key, model } = setup("codex");
+  const prefix = `{"model":"${model}","input":"`;
+  const text = "x".repeat(256 * 1024 - prefix.length - 1) + "🎨中文";
+  const bytes = Buffer.from(`${prefix}${text}"}`);
+  for (const compressed of [false, true]) {
+    const headers = new Headers({ authorization: "Bearer " + key.key });
+    if (compressed) headers.set("content-encoding", "zstd");
+    const body = compressed ? zstdCompressSync(bytes) : new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, 256 * 1024));
+        controller.enqueue(bytes.subarray(256 * 1024));
+        controller.close();
+      },
+    });
+    const result = await handleResponses(new Request("http://relay.invalid/v1/responses", {
+      method: "POST", headers, body, duplex: "half",
+    }));
+    assert.equal(result.status, 200);
+    assert.equal(calls.at(-1).payload.input[0].content[0].text, text);
+  }
 });
 
 test("Responses accepts CLI zstd, preserves Lite headers and scopes CPA instructions to one key", async () => {

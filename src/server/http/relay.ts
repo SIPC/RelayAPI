@@ -1,7 +1,8 @@
 import "server-only";
 
-import { promisify } from "node:util";
-import { zstdDecompress } from "node:zlib";
+import { Duplex } from "node:stream";
+import { createZstdDecompress } from "node:zlib";
+import { acquireLargeUpload, LARGE_UPLOAD_BYTES } from "@/src/server/http/largeUploads";
 import { countAntigravityTokens, sendAntigravity, type AntigravityOutcome } from "@/src/server/antigravity/client";
 import { claudeMessagesToResponses, responsesStreamToClaude, responsesToClaudeMessage } from "@/src/server/antigravity/messages";
 import { antigravityStandardModels, isAntigravityModelId } from "@/src/server/antigravity/protocol";
@@ -193,6 +194,7 @@ export async function handleOpenAIResponses(request: Request) {
   const startedAt = new Date().toISOString();
   const start = Date.now();
   const timing = createStageTimer();
+  let releaseUpload: (() => void) | undefined;
   let apiKey: RelayApiKeyContext | null = null;
   let channel: ChannelRecord | null = null;
   let input: Record<string, unknown> | null = null;
@@ -201,7 +203,11 @@ export async function handleOpenAIResponses(request: Request) {
       authenticateRelayRequest(request),
     );
     input = await timing.timeAsync("read_request_body", "读取请求 Body", () =>
-      readJsonObject(request),
+      readJsonObject(request, async () => {
+        releaseUpload = await timing.timeAsync("large_upload_queue", "等待大请求上传", () =>
+          acquireLargeUpload(request.signal),
+        );
+      }),
     );
     const model = stringValue(input.model) || serverConfig.codexDefaultModel;
     const selected = timing.time("select_channel", "选择通道", () =>
@@ -315,7 +321,13 @@ export async function handleOpenAIResponses(request: Request) {
       input,
       timing,
     );
-    return errorToResponse(error);
+    const response = errorToResponse(error);
+    if (error instanceof HttpError && error.code === "large_upload_busy") {
+      response.headers.set("Retry-After", "15");
+    }
+    return response;
+  } finally {
+    releaseUpload?.();
   }
 }
 
@@ -2280,22 +2292,52 @@ function tapStream(
   );
 }
 
-const decompressZstd = promisify(zstdDecompress);
+const MAX_JSON_BYTES = 100 * 1024 * 1024;
 
-async function readJsonObject(request: Request) {
+async function readJsonObject(request: Request, onLarge?: () => Promise<void>) {
   const contentLength = Number(request.headers.get("content-length") || 0);
-  if (contentLength > 100 * 1024 * 1024) {
+  if (contentLength > MAX_JSON_BYTES) {
     throw new HttpError(413, "body_too_large", "Request body is too large");
   }
+  const large = contentLength >= LARGE_UPLOAD_BYTES;
+  if (large) await onLarge?.();
   let parsed: unknown;
   try {
-    if (request.headers.get("content-encoding") === "zstd") {
-      const decoded = await decompressZstd(await request.bytes(), { maxOutputLength: 100 * 1024 * 1024 });
-      parsed = JSON.parse(decoded.toString("utf8"));
+    const compressed = request.headers.get("content-encoding") === "zstd";
+    if (request.body && (compressed || !contentLength)) {
+      // For chunked or compressed requests, count decoded bytes before parsing JSON.
+      const decoded = compressed
+        ? request.body.pipeThrough(Duplex.toWeb(createZstdDecompress({ chunkSize: 256 * 1024 })) as ReadableWritablePair<Uint8Array, Uint8Array>)
+        : request.body;
+      let bytes = 0;
+      const decoder = new TextDecoder();
+      let text = "";
+      await decoded.pipeTo(new WritableStream({
+        async write(chunk) {
+          const previous = bytes;
+          bytes += chunk.byteLength;
+          if (bytes > MAX_JSON_BYTES) throw new HttpError(413, "body_too_large", "Request body is too large");
+          if (!large && previous < LARGE_UPLOAD_BYTES && bytes >= LARGE_UPLOAD_BYTES) await onLarge?.();
+          text += decoder.decode(chunk, { stream: true });
+        },
+      }));
+      parsed = JSON.parse(text + decoder.decode());
+    } else if (request.body && large && onLarge) {
+      // The upload slot bounds this allocation. Avoid retaining every chunk plus a joined copy.
+      const bytes = new Uint8Array(contentLength);
+      let offset = 0;
+      await request.body.pipeTo(new WritableStream({
+        write(chunk) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        },
+      }));
+      parsed = JSON.parse(new TextDecoder().decode(bytes.subarray(0, offset)));
     } else {
       parsed = await request.json();
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
     throw new HttpError(400, "invalid_json", "Request body must be valid JSON");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {

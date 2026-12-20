@@ -32,6 +32,8 @@ RelayAPI 是一个基于 Next.js App Router 的分层中继服务，用于管理
 Codex OAuth 的会话和工具处理以 CPA `4bcc50d` 为对照，Claude OAuth 以 `8289ec4c` 为对照：
 
 - `POST /v1/chat/completions`、`POST /v1/responses`：支持 Codex 和 Claude 模型；普通 HTTP 请求使用 HTTP 上游，按调用方选择返回 JSON 或 SSE，省略 `stream` 时返回 JSON。
+- `POST /v1/responses` 的大请求（声明长度或解压后达到 16 MiB）每进程同时处理 1 个，另可排队 2 个。流式请求收到上游响应头后即可放行下一个，不等待整个流结束。队满或等待超过 90 秒返回 `429 large_upload_busy` 和 `Retry-After: 15`。小请求不排队。
+- 转发到 `https://chatgpt.com/backend-api/codex/responses` 的 HTTP JSON 请求估算达到 1 MiB 时尝试 Zstd 无损压缩，仅在体积变小时使用。上游返回 400 或 415 时，改用原始 JSON 重发一次。自定义上游、WebSocket 帧和原生 Images 接口不启用此压缩。
 - `POST /v1/messages`、`POST /v1/messages/count_tokens`：提供原生 Claude Messages 和 token 计数接口，支持 Bearer 或 `x-api-key` 形式的 Relay API Key。Claude Code 也可直接使用 Codex 模型：与 CPA 一致，Messages 转换为 Codex Responses（system 转 developer 消息，长工具名和调用 ID 缩短后在响应中还原，thinking 预算映射为 reasoning effort，只回放 Codex 签发的 reasoning 签名，同一 Claude Code 会话复用一个 prompt cache），token 计数用 o200k 分词器在本地计算。Codex 渠道开启 Responses 能力即可承载这两个接口。
 - Codex 优先使用显式 `prompt_cache_key` 或会话标识。缺少标识时，按 Relay Key、协议、开头的系统指令和首条用户输入推导缓存键。相同开头的独立会话请传不同的 `Session-Id`。Messages 缺失 Codex 推理签名时，仅在调用方、凭据、模型、会话、历史前缀和回复或工具调用匹配时回放，进程内最多保留 1 小时。
 - Responses 支持 CLI 的 zstd 压缩请求。需要复用指令时，携带固定的 `Session-Id`，首次设置 `client_metadata.cpa_session_instructions` 为 `start` 并提供 `instructions`，后续设置为 `reuse`。基线最多 32 KiB，按 Relay Key 和会话隔离，进程内保留 24 小时，最多 512 个会话。重启、过期或淘汰后需重新发送完整上下文。
