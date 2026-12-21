@@ -2,6 +2,7 @@ import "server-only";
 
 import { getLogDb, getMainDb } from "@/src/server/db/sqlite";
 import { HttpError } from "@/src/server/http/errors";
+import { standardRates } from "@/src/server/services/standardPricing";
 import { calendarDate, startOfDay, statisticsZone } from "@/src/server/services/statisticsTime";
 import type {
   UsageRankingHour, UsageRankingReport, UsageRankingRow, UsageRankingTokens,
@@ -21,7 +22,7 @@ const ROW_MODEL_LIMIT = 5;
 type DayGroup = {
   quarter: string; api_key_id: string; api_key_name: string | null; credential_id: string;
   credential_email: string | null; model: string; requests: number; errors: number;
-  prompt: number; cached: number; cache_write: number; output: number; total: number;
+  max_prompt: number; input: number; cached: number; cache_write: number; output: number; total: number;
 };
 
 const dayCache = new Map<string, { expiresAt: number; groups: DayGroup[] }>();
@@ -106,17 +107,21 @@ async function dayGroups(from: number, to: number, now: number) {
   if (cached && cached.expiresAt > now) return cached.groups;
   // Let relay requests run between the days of a 7-day ranking.
   await new Promise((resolve) => setImmediate(resolve));
+  // Split at both pricing thresholds before summing. Within a band the
+  // longest request selects the same rates as every other request.
   const groups = getLogDb().prepare(`SELECT
       substr(started_at, 1, 14) || printf('%02d', CAST(substr(started_at, 15, 2) AS INTEGER) / 15 * 15) AS quarter,
       COALESCE(api_key_id, '') AS api_key_id, MAX(api_key_name) AS api_key_name,
       COALESCE(credential_id, '') AS credential_id, MAX(credential_email) AS credential_email, model,
       COUNT(*) AS requests, SUM(status_code >= 400) AS errors,
-      SUM(prompt_tokens) AS prompt, SUM(cached_tokens) AS cached,
+      MAX(prompt_tokens) AS max_prompt,
+      SUM(MAX(0, prompt_tokens - COALESCE(cached_tokens, 0) - COALESCE(cache_write_tokens, 0))) AS input,
+      SUM(cached_tokens) AS cached,
       COALESCE(SUM(cache_write_tokens), 0) AS cache_write,
       SUM(completion_tokens) AS output, SUM(total_tokens) AS total
     FROM request_logs INDEXED BY idx_request_logs_started
     WHERE started_at >= ? AND started_at < ? AND request_type <> 'models'
-    GROUP BY quarter, 2, 4, model`)
+    GROUP BY quarter, 2, 4, model, prompt_tokens > 100000, prompt_tokens > 272000`)
     .all(new Date(from).toISOString(), new Date(to).toISOString()) as DayGroup[];
   for (const [key, entry] of dayCache) if (entry.expiresAt <= now) dayCache.delete(key);
   dayCache.set(cacheKey, { expiresAt: now + (to > now ? TODAY_TTL_MS : PAST_DAY_TTL_MS), groups });
@@ -128,8 +133,12 @@ function groupTokens(group: DayGroup): UsageRankingTokens {
   const cacheRead = Number(group.cached);
   const cacheWrite = Number(group.cache_write);
   const output = Number(group.output);
-  const input = Math.max(0, Number(group.prompt) - cacheRead - cacheWrite);
+  const input = Number(group.input);
+  const rates = standardRates(group.model, group.max_prompt);
+  const [base, read, out, write] = rates ?? [0, 0, 0];
   return {
+    costUsd: (input * base + cacheRead * read + cacheWrite * (write ?? 0) + output * out) / 1e6,
+    missingPrice: (!rates && group.total > 0) || (cacheWrite > 0 && write === undefined),
     requests: Number(group.requests), errors: Number(group.errors), input, cacheRead, cacheWrite, output,
     total: Number(group.total),
     weighted: input * PRICE_WEIGHTS.input + cacheRead * PRICE_WEIGHTS.cacheRead
@@ -166,14 +175,16 @@ function ranked(rows: Map<string, UsageRankingRow>) {
       models: row.models.sort((a, b) => b.weighted - a.weighted).slice(0, ROW_MODEL_LIMIT)
         .map((item) => ({ ...item, weighted: Math.round(item.weighted) })),
     }))
-    .sort((a, b) => b.weighted - a.weighted || b.total - a.total);
+    .sort((a, b) => b.costUsd - a.costUsd || b.weighted - a.weighted || b.total - a.total);
 }
 
 function emptyTokens(): UsageRankingTokens {
-  return { requests: 0, errors: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, weighted: 0 };
+  return { costUsd: 0, missingPrice: false, requests: 0, errors: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, weighted: 0 };
 }
 
 function addTokens(target: UsageRankingTokens, add: UsageRankingTokens) {
+  target.costUsd += add.costUsd;
+  target.missingPrice ||= add.missingPrice;
   target.requests += add.requests;
   target.errors += add.errors;
   target.input += add.input;

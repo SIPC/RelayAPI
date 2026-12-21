@@ -561,6 +561,8 @@ export interface AdminOverviewTotals {
 // writes; weighted prices them as input 1, cache read 0.1, cache write 1.25,
 // output 5.
 export interface UsageRankingTokens {
+  costUsd: number;
+  missingPrice: boolean;
   requests: number;
   errors: number;
   input: number;

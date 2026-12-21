@@ -18,10 +18,10 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { adminErrorMessage, getUsageRanking } from "@/lib/admin-api";
 import type { UsageRankingReport, UsageRankingRow } from "@/src/shared/types/entities";
 
-type Metric = "weighted" | "total" | "requests";
+type Metric = "costUsd" | "weighted" | "total" | "requests";
 type Dimension = "byApiKey" | "byCredential" | "byModel";
 
-const METRIC_LABELS: Record<Metric, string> = { weighted: "加权消耗", total: "Token", requests: "请求数" };
+const METRIC_LABELS: Record<Metric, string> = { costUsd: "折算金额", weighted: "加权消耗", total: "Token", requests: "请求数" };
 const DIMENSION_LABELS: Record<Dimension, string> = { byApiKey: "按密钥", byCredential: "按凭据", byModel: "按模型" };
 const CLASSES = [
   { key: "input", label: "Input", color: "var(--color-sky-500)" },
@@ -36,7 +36,7 @@ export function UsageRankingCard({ timeZone, today }: { timeZone: string; today:
   const [selected, setDate] = React.useState<string | null>(null);
   const date = selected && selected < today ? selected : today;
   const [days, setDays] = React.useState<1 | 7>(1);
-  const [metric, setMetric] = React.useState<Metric>("weighted");
+  const [metric, setMetric] = React.useState<Metric>("costUsd");
   const [dimension, setDimension] = React.useState<Dimension>("byApiKey");
   const [report, setReport] = React.useState<UsageRankingReport | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -76,7 +76,9 @@ export function UsageRankingCard({ timeZone, today }: { timeZone: string; today:
       <CardHeader>
         <CardTitle>分时用量与消耗排行</CardTitle>
         <CardDescription>
-          {rangeLabel} · 按小时统计，时区 {timeZone}。加权消耗按 API 价格比例折算（input 1 : cache read 0.1 : cache write 1.25 : output 5）。
+          {rangeLabel} · {timeZone} · {metric === "weighted"
+            ? "加权比例：新输入 1，缓存读 0.1，缓存写 1.25，输出 5。"
+            : "按模型标准 API 单价估算美元费用，含长上下文费率。缓存写入按短时费率估算。"}
         </CardDescription>
         <CardAction>
           <Button size="icon-sm" variant="ghost" aria-label="刷新排行" disabled={loading} onClick={() => void load()}>
@@ -132,14 +134,16 @@ export function UsageRankingCard({ timeZone, today }: { timeZone: string; today:
 
 function Summary({ report }: { report: UsageRankingReport }) {
   const { totals } = report;
+  const missing = report.byModel.filter(row => row.missingPrice).map(row => row.label);
   const items = [
+    ["折算金额 (USD)", formatCost(totals), missing.length ? "仅合计已知价格" : "标准 API 估算"],
     ["请求", formatNumber(totals.requests), totals.errors ? `${formatNumber(totals.errors)} 个错误` : "无错误"],
     ["Token", formatTokens(totals.total), `输出 ${formatTokens(totals.output)}`],
     ["加权消耗", formatTokens(totals.weighted), "按 input 计的等价 token"],
     ["缓存读", formatTokens(totals.cacheRead), `写 ${formatTokens(totals.cacheWrite)} · 新输入 ${formatTokens(totals.input)}`],
   ];
   return (
-    <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+    <div className="grid grid-cols-2 gap-2 lg:grid-cols-5">
       {items.map(([label, value, hint]) => (
         <div key={label} className="rounded-lg border bg-muted/30 px-3 py-2">
           <div className="text-xs text-muted-foreground">{label}</div>
@@ -147,6 +151,11 @@ function Summary({ report }: { report: UsageRankingReport }) {
           <div className="truncate text-[11px] text-muted-foreground">{hint}</div>
         </div>
       ))}
+      {missing.length > 0 && (
+        <p className="col-span-full text-xs break-all text-amber-700 dark:text-amber-400">
+          缺价部分未计入金额和占比：{missing.join("、")}
+        </p>
+      )}
     </div>
   );
 }
@@ -157,12 +166,15 @@ function HourlyChart({ report, metric, days }: { report: UsageRankingReport; met
     hour: `${hour.hour} ${hour.offset}`,
     tick: `${hour.hour.slice(11)}时${hours[i - 1]?.hour === hour.hour ? "②" : hours[i + 1]?.hour === hour.hour ? "①" : ""}`,
     requests: hour.requests,
+    costUsd: hour.costUsd,
+    missingPrice: hour.missingPrice,
     // Stack by token class; weighted stacks each class at its price.
     ...Object.fromEntries(CLASSES.map(({ key }) => [key,
       metric === "weighted" ? Math.round(hour[key] * weights[key]) : hour[key]])),
   }));
-  const config: ChartConfig = metric === "requests"
-    ? { requests: { label: "请求数", color: "var(--color-sky-500)" } }
+  const single = metric === "requests" || metric === "costUsd";
+  const config: ChartConfig = single
+    ? { [metric]: { label: METRIC_LABELS[metric], color: "var(--color-sky-500)" } }
     : Object.fromEntries(CLASSES.map(({ key, label, color }) => [key, { label, color }]));
   return (
     <ChartContainer config={config} className="aspect-auto h-64 w-full">
@@ -171,13 +183,14 @@ function HourlyChart({ report, metric, days }: { report: UsageRankingReport; met
         <XAxis dataKey="hour" tickLine={false} axisLine={false} minTickGap={8}
           ticks={days === 7 ? data.filter((row, i) => row.hour.slice(0, 10) !== data[i - 1]?.hour.slice(0, 10)).map((row) => row.hour) : undefined}
           tickFormatter={(value: string) => days === 7 ? value.slice(5, 10) : data.find((row) => row.hour === value)?.tick ?? ""} />
-        <YAxis width={44} tickLine={false} axisLine={false}
-          tickFormatter={(value: number) => (metric === "requests" ? formatNumber(value) : formatTokens(value))} />
+        <YAxis width={metric === "costUsd" ? 64 : 44} tickLine={false} axisLine={false}
+          tickFormatter={(value: number) => metric === "costUsd" ? `$${Number(value.toPrecision(4))}` : metric === "requests" ? formatNumber(value) : formatTokens(value)} />
         <ChartTooltip cursor={{ fillOpacity: 0.4 }}
-          content={<ChartTooltipContent labelFormatter={(_, payload) => hourLabel(String(payload?.[0]?.payload?.hour ?? ""))} />} />
-        {metric !== "requests" && <ChartLegend content={<ChartLegendContent />} />}
-        {metric === "requests" ? (
-          <Bar dataKey="requests" fill="var(--color-requests)" radius={2} isAnimationActive={false} />
+          content={<ChartTooltipContent labelFormatter={(_, payload) => hourLabel(String(payload?.[0]?.payload?.hour ?? ""))}
+            formatter={metric === "costUsd" ? (_, __, item) => `折算金额 ${formatCost(item.payload)}` : undefined} />} />
+        {!single && <ChartLegend content={<ChartLegendContent />} />}
+        {single ? (
+          <Bar dataKey={metric} fill={`var(--color-${metric})`} radius={2} isAnimationActive={false} />
         ) : (
           CLASSES.map(({ key }) => (
             <Bar key={key} dataKey={key} stackId="tokens" fill={`var(--color-${key})`} isAnimationActive={false} />
@@ -191,17 +204,19 @@ function HourlyChart({ report, metric, days }: { report: UsageRankingReport; met
 function RankingTable({ rows, metric, total }: {
   rows: UsageRankingRow[]; metric: Metric; total: UsageRankingReport["totals"];
 }) {
-  const sorted = rows.filter(row => row[metric] > 0).sort((a, b) => b[metric] - a[metric] || b.weighted - a.weighted);
+  const sorted = rows.filter(row => row[metric] > 0 || (metric === "costUsd" && row.missingPrice))
+    .sort((a, b) => b[metric] - a[metric] || b.weighted - a.weighted);
   if (!sorted.length) {
     return <div className="py-8 text-center text-sm text-muted-foreground">{rows.length ? "这段时间没有消耗" : "这段时间没有请求"}</div>;
   }
-  const max = Math.max(sorted[0][metric], 1);
+  const max = sorted[0][metric] || 1;
   return (
     <Table>
       <TableHeader>
         <TableRow>
           <TableHead className="w-8">#</TableHead>
           <TableHead>名称</TableHead>
+          <TableHead className="text-right">折算金额 (USD)</TableHead>
           <TableHead className="text-right">请求</TableHead>
           <TableHead className="text-right">新输入</TableHead>
           <TableHead className="text-right">缓存读</TableHead>
@@ -215,18 +230,19 @@ function RankingTable({ rows, metric, total }: {
       <TableBody>
         {sorted.map((row, index) => (
           <TableRow key={row.key || `empty-${index}`}>
-            <TableCell className="text-muted-foreground tabular-nums">{index + 1}</TableCell>
+            <TableCell className="text-muted-foreground tabular-nums">{row[metric] ? index + 1 : "—"}</TableCell>
             <TableCell className="max-w-56">
               <div className="truncate font-medium" title={row.label}>{row.label}</div>
-              <div className="mt-1 flex items-center gap-2">
+              {row[metric] > 0 && <div className="mt-1 flex items-center gap-2">
                 <div className="h-1.5 w-24 overflow-hidden rounded-full bg-muted">
                   <div className="h-full bg-primary" style={{ width: `${(row[metric] / max) * 100}%` }} />
                 </div>
                 <span className="text-[11px] text-muted-foreground tabular-nums">
                   {formatShare(row[metric], total[metric])}
                 </span>
-              </div>
+              </div>}
             </TableCell>
+            <TableCell className="text-right font-semibold tabular-nums">{formatCost(row)}</TableCell>
             <TableCell className="text-right tabular-nums">
               {formatNumber(row.requests)}
               {row.errors > 0 && <div className="text-[11px] text-destructive">{formatNumber(row.errors)} 错误</div>}
@@ -252,6 +268,12 @@ function RankingTable({ rows, metric, total }: {
       </TableBody>
     </Table>
   );
+}
+
+function formatCost({ costUsd, missingPrice }: { costUsd: number; missingPrice: boolean }) {
+  if (!costUsd && missingPrice) return "缺价";
+  const value = costUsd > 0 && costUsd < 0.01 ? "<$0.01" : `$${costUsd.toFixed(2)}`;
+  return missingPrice ? `${value}（部分缺价）` : value;
 }
 
 function shiftDate(date: string, days: number) {

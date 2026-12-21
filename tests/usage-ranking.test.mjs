@@ -58,7 +58,7 @@ test("merge unnamed usage across quarters, keep failed calls and omit empty badg
   assert.equal(report.byModel[0].models.length, 1);
 });
 
-test("single day uses local midnight, splits token classes and ranks by weighted cost", async () => {
+test("single day keeps weights but ranks priced usage before missing prices", async () => {
   const report = await getUsageRanking({ date: "2026-12-10", days: 1, timeZone: "Asia/Singapore" }, now);
   assert.equal(report.from, "2026-12-09T16:00:00.000Z");
   assert.equal(report.to, "2026-12-10T16:00:00.000Z");
@@ -69,19 +69,42 @@ test("single day uses local midnight, splits token classes and ranks by weighted
 
   // a: input (1000-600-100)+200 = 500, cache read 600, write 100, output 60.
   // weighted = 500 + 60 + 125 + 300 = 985. b: input 110, output 300 -> 110 + 1500 = 1610.
-  assert.deepEqual(report.byApiKey.map((row) => [row.key, row.weighted]), [["b", 1610], ["a", 985]]);
-  const a = report.byApiKey[1];
+  assert.deepEqual(report.byApiKey.map((row) => [row.key, row.weighted]), [["a", 985], ["b", 1610]]);
+  const a = report.byApiKey[0];
+  assert.equal(a.costUsd, 0.00035);
+  assert.equal(a.missingPrice, true);
+  assert.equal(report.byApiKey[1].costUsd, 0);
+  assert.equal(report.totals.missingPrice, true);
   assert.deepEqual([a.input, a.cacheRead, a.cacheWrite, a.output, a.total], [500, 600, 100, 60, 1260]);
   assert.equal(a.label, "A");
   // gpt-5 for a: 200 + 50 = 250 weighted; claude-opus: 300 + 60 + 125 + 250 = 735.
   assert.deepEqual(a.models.map((m) => [m.model, m.weighted]), [["claude-opus", 735], ["gpt-5", 250]]);
 
-  assert.deepEqual(report.byCredential.map((row) => [row.key, row.weighted]), [["cred-1", 2345], ["cred-2", 250]]);
-  assert.equal(report.byCredential[0].label, "cred-1@example.com");
-  assert.deepEqual(report.byModel.map((row) => row.key), ["claude-opus", "gpt-5"]);
+  assert.deepEqual(report.byCredential.map((row) => [row.key, row.weighted]), [["cred-2", 250], ["cred-1", 2345]]);
+  assert.equal(report.byCredential[1].label, "cred-1@example.com");
+  assert.deepEqual(report.byModel.map((row) => row.key), ["gpt-5", "claude-opus"]);
 
   const busy = report.hours.filter((hour) => hour.requests).map((hour) => [hour.hour, hour.requests]);
   assert.deepEqual(busy, [["2026-12-10T00", 1], ["2026-12-10T09", 1], ["2026-12-10T13", 1], ["2026-12-10T23", 1]]);
+});
+
+test("price each request before grouping by local hour, key, credential and model", async () => {
+  const base = { at: "2026-10-08T16:00:00.000Z", key: "a", model: "openai/gpt-6.3-astra" };
+  // Same quarter, different tiers: $0.1088 cached + $0.04 output, then $1.144 long.
+  log({ ...base, prompt: 272000, cached: 272000, output: 1000 });
+  log({ ...base, prompt: 300000, cached: 280000, output: 10000 });
+  log({ ...base, model: "claude-opus-5-5", prompt: 100000, cached: 20000, cacheWrite: 50000, output: 1000 });
+  log({ ...base, key: "b", credential: "cred-2", model: "gpt-6-luna", prompt: 1000000 });
+  log({ ...base, key: "b", model: "gpt-6-luna", output: 2000000, at: "2026-10-02T16:00:00.000Z" });
+  const input = { date: "2026-10-09", timeZone: "Asia/Singapore" };
+  const day = await getUsageRanking(input, now);
+  assert.equal(day.totals.missingPrice, false);
+  assert.equal(day.hours[0].costUsd.toFixed(4), "1.8868");
+  assert.deepEqual(day.byApiKey.map(r => [r.key, r.costUsd.toFixed(4)]), [["a", "1.6868"], ["b", "0.2000"]]);
+  const week = await getUsageRanking({ ...input, days: 7 }, now);
+  assert.deepEqual(week.byCredential.map(r => r.costUsd.toFixed(4)), ["2.6868", "0.2000"]);
+  assert.deepEqual(week.byModel.map(r => r.costUsd.toFixed(4)), ["1.2928", "1.2000", "0.3940"]);
+  assert.deepEqual(week.byApiKey.map(r => r.costUsd.toFixed(4)), ["1.6868", "1.2000"]);
 });
 
 test("seven days end on the chosen date and include its first local day", async () => {
