@@ -506,6 +506,39 @@ test("quota burn: per-cycle deltas with precision error, shared accounts, and sp
   assert.match(five.current.reason, /精度误差/);
 });
 
+test("credential costs follow reported weekly resets, isolate duplicate imports and flag partial records", () => {
+  const account = randomUUID(), id = credential(account), duplicate = credential(account);
+  const week = 7 * 86400_000;
+  const end = Math.floor(now / minute) * minute - 53 * minute;
+  const start = end - week + 4 * minute;
+  const read = () => getQuotaBurnReport("claude", id).costs;
+  assert.equal(read(), null);
+  headers(id, 0.1, 0.2, end + minute, end + week);
+  assert.equal(read().previous, null);
+  assert.match(read().current.warnings.join(), /推算/);
+  headers(id, 0.1, 0.2, end - minute, end);
+  headers(id, 0.1, 0.2, start - minute, start);
+  const log = (credentialId, at, model = "claude-opus-5-5") => appendRequestLog({
+    credentialId, startedAt: new Date(at).toISOString(), model, method: "POST", path: "/v1/messages",
+    requestType: "messages", stream: true, statusCode: 200, latencyMs: 1,
+    usage: { promptTokens: 100000, cachedTokens: 20000, cacheWriteTokens: 50000, completionTokens: 1000, totalTokens: 101000 },
+  });
+  log(id, start - 1);
+  log(id, start);
+  log(id, end - 1);
+  log(duplicate, end - 1);
+  log(id, end);
+  log(id, now + minute);
+  const costs = read();
+  assert.equal(costs.window, "7d");
+  assert.deepEqual(costs.previous, { from: new Date(start).toISOString(), to: new Date(end).toISOString(), costUsd: 0.788, warnings: [] });
+  assert.deepEqual(costs.current, { from: new Date(end).toISOString(), to: new Date(now).toISOString(), costUsd: 0.394, warnings: [] });
+  log(id, end - 2, "unpriced");
+  getLogDb().prepare("DELETE FROM request_logs WHERE started_at <= ?").run(new Date(start).toISOString());
+  assert.equal(read().previous.costUsd, 0.394);
+  assert.deepEqual(read().previous.warnings, ["日志未覆盖周期起点", "缺价：unpriced"]);
+});
+
 test("quota burn: Codex WHAM and header samples with reset jitter share a cycle; a reset starts over", () => {
   now = Math.floor(Date.now() / (5 * minute)) * 5 * minute;
   const id = randomUUID();

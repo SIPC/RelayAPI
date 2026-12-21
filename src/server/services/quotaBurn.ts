@@ -2,6 +2,7 @@ import "server-only";
 
 import { getLogDb } from "@/src/server/db/sqlite";
 import { HttpError } from "@/src/server/http/errors";
+import { PRICE_BANDS, PRICE_COLUMNS, standardCost, type PriceGroup } from "@/src/server/services/standardPricing";
 import { claudeQuotaAccountKey } from "@/src/server/repositories/claudeQuota";
 import { listClaudeCredentials } from "@/src/server/repositories/claudeCredentials";
 import { getCodexCredentialById } from "@/src/server/repositories/codexCredentials";
@@ -44,8 +45,65 @@ export function getQuotaBurnReport(provider: "claude" | "codex", credentialId: s
     burnWindow(provider, subject, credentialIds, id, now));
   return {
     provider, credential_id: credentialId, generated_at: new Date(now).toISOString(),
+    costs: cycleCosts(provider, subject, credentialId, now),
     shared_credentials: credentialIds.length, price_weights: PRICE_WEIGHTS[provider], windows,
   };
+}
+
+function cycleCosts(provider: "claude" | "codex", subject: string, credentialId: string, now: number): QuotaBurnReport["costs"] {
+  const db = getLogDb();
+  // Read reset history independently of the burn chart's shorter lookback.
+  // Three reset timestamps may span more than 14 days of observations.
+  const resets = db.prepare(`SELECT window_id, reset_key * 60000 AS end, MIN(first_at) AS seen
+    FROM quota_snapshots WHERE provider = ? AND subject = ? AND first_at <= ?
+    GROUP BY window_id, reset_key ORDER BY reset_key`).all(provider, subject, now) as
+    { window_id: QuotaSnapshotWindow; end: number; seen: number }[];
+  if (!resets.length) return null;
+  const window = resets.some(r => r.window_id === "7d") ? "7d" : "5h";
+  const duration = (window === "7d" ? 168 : 5) * HOUR;
+  const boundaries = resets.filter(r => r.window_id === window);
+  const last = boundaries.findLastIndex(r => r.end <= now);
+  const earliest = db.prepare("SELECT MIN(started_at) AS at FROM request_logs").get()?.at as string | null;
+
+  function cost(index: number) {
+    const reset = boundaries[index];
+    if (!reset) return null;
+    const prior = boundaries[index - 1]?.end;
+    const warnings: string[] = [];
+    // Never extrapolate a previous cycle from a future reset alone. If only
+    // the end was observed, mark the nominal start as an approximation.
+    const inferred = !prior || reset.end - prior > duration + 15 * 60_000;
+    const start = inferred ? reset.end - duration : prior;
+    if (start >= now) return null;
+    if (inferred) warnings.push("缺少相邻重置记录，起点为推算值");
+    if (reset.end <= now - duration) warnings.push("快照已过期，无法确认是否为上个周期");
+    if (reset.seen < start - 60_000 || boundaries[index + 1]?.seen < reset.end - 60_000) {
+      warnings.push("重置记录重叠，边界不确定");
+    }
+    const from = new Date(start).toISOString();
+    const to = new Date(Math.min(reset.end, now)).toISOString();
+    if (!earliest || earliest > from) warnings.push("日志未覆盖周期起点");
+    const groups = db.prepare(`SELECT model, ${PRICE_COLUMNS},
+        MAX(total_tokens = 0 OR total_tokens <> prompt_tokens + completion_tokens OR
+          prompt_tokens < cached_tokens + COALESCE(cache_write_tokens, 0)) AS incomplete,
+        MAX(cache_write_tokens IS NULL AND prompt_tokens > cached_tokens) AS unsplit
+      FROM request_logs INDEXED BY idx_request_logs_credential
+      WHERE credential_id = ? AND started_at >= ? AND started_at < ? AND request_type <> 'models'
+      GROUP BY ${PRICE_BANDS}`).all(credentialId, from, to) as (PriceGroup & { incomplete: number; unsplit: number })[];
+    let costUsd = 0;
+    const missing = new Set<string>();
+    for (const group of groups) {
+      const price = standardCost(group);
+      costUsd += price.costUsd;
+      if (price.missingPrice) missing.add(group.model.trim() || "未知模型");
+    }
+    if (!groups.length) warnings.push("没有该凭据的请求记录");
+    if (groups.some(g => g.incomplete)) warnings.push("部分请求缺少完整用量");
+    if (provider === "claude" && groups.some(g => g.unsplit)) warnings.push("旧日志无法拆分缓存写入");
+    if (missing.size) warnings.push(`缺价：${[...missing].join("、")}`);
+    return { from, to, costUsd, warnings };
+  }
+  return { window, previous: cost(last), current: cost(last + 1) };
 }
 
 function burnWindow(

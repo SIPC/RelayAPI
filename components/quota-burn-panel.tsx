@@ -48,7 +48,7 @@ export function QuotaBurnPanel({
   }, [provider, credentialId]);
 
   const toggle = () => {
-    if (!open && !report && !loading) void load();
+    if (!open && !loading) void load();
     setOpen(!open);
   };
 
@@ -60,7 +60,7 @@ export function QuotaBurnPanel({
         aria-expanded={open}
         onClick={toggle}
       >
-        <span>Token / 额度消耗：</span>
+        <span>周期费用 / Token / 额度消耗</span>
         <ChevronDownIcon className={`size-4 transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
       {open && (
@@ -71,13 +71,14 @@ export function QuotaBurnPanel({
           {error && <div className="text-xs text-destructive">{error}</div>}
           {report && (
             <>
+              <CycleCosts report={report} />
               {report.windows.map((window) => (
                 <BurnWindow key={window.id} report={report} window={window} />
               ))}
               <div className="flex items-start justify-between gap-2 text-[11px] text-muted-foreground">
                 <span>
                   额度只有约 {formatPoints(report.windows.find((w) => w.resolution)?.resolution ?? 1)} 精度，±
-                  为取整误差。{report.shared_credentials > 1 && `同一订阅的 ${report.shared_credentials} 个凭据合并计算。`}
+                  为取整误差。{report.shared_credentials > 1 && `额度分析合并同一订阅的 ${report.shared_credentials} 个凭据，费用仅计当前凭据。`}
                   只统计经过 Relay 的 token。
                 </span>
                 <Button size="icon-xs" variant="ghost" aria-label="重新计算" disabled={loading} onClick={() => void load()}>
@@ -88,6 +89,32 @@ export function QuotaBurnPanel({
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function CycleCosts({ report: { costs } }: { report: QuotaBurnReport }) {
+  return (
+    <div className="grid gap-2 rounded-md border border-border/50 bg-background/55 p-2 text-xs">
+      <div className="font-medium">API 折算费用 (USD) · {costs?.window === "5h" ? "5 小时窗口（暂无周额度）" : "7 天窗口"}</div>
+      {(["previous", "current"] as const).map(key => {
+        const cycle = costs?.[key];
+        const partial = !!cycle?.warnings.length;
+        return (
+          <div key={key} className="grid gap-0.5">
+            <div className="flex flex-wrap justify-between gap-1">
+              <span>{key === "previous" ? "上个已结束周期" : "本周期累计"}</span>
+              {cycle ? <b className="tabular-nums">
+                {partial ? "仅供参考 · " : ""}{partial && !cycle.costUsd ? "无法估算" :
+                  cycle.costUsd > 0 && cycle.costUsd < 0.01 ? "<$0.01" : `$${cycle.costUsd.toFixed(2)}`}
+              </b> : <span className="text-muted-foreground">缺少重置记录，边界未知</span>}
+            </div>
+            {cycle && <div className="text-muted-foreground tabular-nums">{formatTime(cycle.from)} 至 {formatTime(cycle.to)}</div>}
+            {partial && <div className="break-all text-amber-700 dark:text-amber-400">非完整金额：{cycle.warnings.join("；")}</div>}
+          </div>
+        );
+      })}
+      <div className="text-[11px] text-muted-foreground">仅估算本凭据经 Relay 的用量，缓存写入按短时计价。重置时间精确到分钟 · {Intl.DateTimeFormat().resolvedOptions().timeZone}</div>
     </div>
   );
 }

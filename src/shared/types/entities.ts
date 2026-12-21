@@ -429,7 +429,19 @@ export interface QuotaBurnWindow {
   recent: QuotaBurnEstimate;
 }
 
+export interface QuotaCycleCost {
+  from: string;
+  to: string;
+  costUsd: number;
+  warnings: string[];
+}
+
 export interface QuotaBurnReport {
+  costs: {
+    window: "7d" | "5h";
+    previous: QuotaCycleCost | null;
+    current: QuotaCycleCost | null;
+  } | null;
   provider: "claude" | "codex";
   credential_id: string;
   generated_at: string;

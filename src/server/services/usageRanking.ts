@@ -2,7 +2,7 @@ import "server-only";
 
 import { getLogDb, getMainDb } from "@/src/server/db/sqlite";
 import { HttpError } from "@/src/server/http/errors";
-import { standardRates } from "@/src/server/services/standardPricing";
+import { PRICE_BANDS, PRICE_COLUMNS, standardCost, type PriceGroup } from "@/src/server/services/standardPricing";
 import { calendarDate, startOfDay, statisticsZone } from "@/src/server/services/statisticsTime";
 import type {
   UsageRankingHour, UsageRankingReport, UsageRankingRow, UsageRankingTokens,
@@ -19,10 +19,9 @@ const ROW_MODEL_LIMIT = 5;
 // with :30 and :45 offsets still map to whole local hours), key, credential
 // and model. A day is one range read of idx_request_logs_started: about 25 ms
 // for 10k requests. Finished days are cached for an hour, today for 15 s.
-type DayGroup = {
+type DayGroup = PriceGroup & {
   quarter: string; api_key_id: string; api_key_name: string | null; credential_id: string;
-  credential_email: string | null; model: string; requests: number; errors: number;
-  max_prompt: number; input: number; cached: number; cache_write: number; output: number; total: number;
+  credential_email: string | null; requests: number; errors: number;
 };
 
 const dayCache = new Map<string, { expiresAt: number; groups: DayGroup[] }>();
@@ -107,21 +106,15 @@ async function dayGroups(from: number, to: number, now: number) {
   if (cached && cached.expiresAt > now) return cached.groups;
   // Let relay requests run between the days of a 7-day ranking.
   await new Promise((resolve) => setImmediate(resolve));
-  // Split at both pricing thresholds before summing. Within a band the
-  // longest request selects the same rates as every other request.
   const groups = getLogDb().prepare(`SELECT
       substr(started_at, 1, 14) || printf('%02d', CAST(substr(started_at, 15, 2) AS INTEGER) / 15 * 15) AS quarter,
       COALESCE(api_key_id, '') AS api_key_id, MAX(api_key_name) AS api_key_name,
       COALESCE(credential_id, '') AS credential_id, MAX(credential_email) AS credential_email, model,
       COUNT(*) AS requests, SUM(status_code >= 400) AS errors,
-      MAX(prompt_tokens) AS max_prompt,
-      SUM(MAX(0, prompt_tokens - COALESCE(cached_tokens, 0) - COALESCE(cache_write_tokens, 0))) AS input,
-      SUM(cached_tokens) AS cached,
-      COALESCE(SUM(cache_write_tokens), 0) AS cache_write,
-      SUM(completion_tokens) AS output, SUM(total_tokens) AS total
+      ${PRICE_COLUMNS}
     FROM request_logs INDEXED BY idx_request_logs_started
     WHERE started_at >= ? AND started_at < ? AND request_type <> 'models'
-    GROUP BY quarter, 2, 4, model, prompt_tokens > 100000, prompt_tokens > 272000`)
+    GROUP BY quarter, 2, 4, ${PRICE_BANDS}`)
     .all(new Date(from).toISOString(), new Date(to).toISOString()) as DayGroup[];
   for (const [key, entry] of dayCache) if (entry.expiresAt <= now) dayCache.delete(key);
   dayCache.set(cacheKey, { expiresAt: now + (to > now ? TODAY_TTL_MS : PAST_DAY_TTL_MS), groups });
@@ -134,11 +127,8 @@ function groupTokens(group: DayGroup): UsageRankingTokens {
   const cacheWrite = Number(group.cache_write);
   const output = Number(group.output);
   const input = Number(group.input);
-  const rates = standardRates(group.model, group.max_prompt);
-  const [base, read, out, write] = rates ?? [0, 0, 0];
   return {
-    costUsd: (input * base + cacheRead * read + cacheWrite * (write ?? 0) + output * out) / 1e6,
-    missingPrice: (!rates && group.total > 0) || (cacheWrite > 0 && write === undefined),
+    ...standardCost(group),
     requests: Number(group.requests), errors: Number(group.errors), input, cacheRead, cacheWrite, output,
     total: Number(group.total),
     weighted: input * PRICE_WEIGHTS.input + cacheRead * PRICE_WEIGHTS.cacheRead

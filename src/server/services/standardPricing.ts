@@ -47,7 +47,7 @@ const flat = new Map<string, Rates>([
   ["claude-haiku-4-5", [1, 0.1, 5, 1.25]],
 ]);
 
-export function standardRates(model: string, promptLength: number): Rates | undefined {
+function standardRates(model: string, promptLength: number): Rates | undefined {
   const id = model.trim().toLowerCase().replace(/^(openai|anthropic)\//, "").replace(/-\d{4}-?\d{2}-?\d{2}$/, "");
   if (id === "claude-haiku-5-5") {
     return promptLength > 100_000 ? [0.5, 0.05, 2.5, 0.625] : [0.1, 0.01, 0.5, 0.125];
@@ -57,4 +57,25 @@ export function standardRates(model: string, promptLength: number): Rates | unde
   if (promptLength <= 272_000) return rates;
   const [input, read, output, write] = rates;
   return [input * 2, read * 2, output * 1.5, write && write * 2];
+}
+
+// Split requests before summing. The largest prompt in each band selects
+// the same price as every other request in it, even with cached input.
+export const PRICE_BANDS = "model, prompt_tokens > 100000, prompt_tokens > 272000";
+export const PRICE_COLUMNS = `MAX(prompt_tokens) AS max_prompt,
+  SUM(MAX(0, prompt_tokens - COALESCE(cached_tokens, 0) - COALESCE(cache_write_tokens, 0))) AS input,
+  COALESCE(SUM(cached_tokens), 0) AS cached, COALESCE(SUM(cache_write_tokens), 0) AS cache_write,
+  SUM(completion_tokens) AS output, SUM(total_tokens) AS total`;
+
+export type PriceGroup = {
+  model: string; max_prompt: number; input: number; cached: number; cache_write: number; output: number; total: number;
+};
+
+export function standardCost(group: PriceGroup) {
+  const rates = standardRates(group.model, group.max_prompt);
+  const [base, read, out, write] = rates ?? [0, 0, 0];
+  return {
+    costUsd: (group.input * base + group.cached * read + group.cache_write * (write ?? 0) + group.output * out) / 1e6,
+    missingPrice: (!rates && group.total > 0) || (group.cache_write > 0 && write === undefined),
+  };
 }
