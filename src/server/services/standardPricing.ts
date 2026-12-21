@@ -48,7 +48,9 @@ const flat = new Map<string, Rates>([
 ]);
 
 function standardRates(model: string, promptLength: number): Rates | undefined {
-  const id = model.trim().toLowerCase().replace(/^(openai|anthropic)\//, "").replace(/-\d{4}-?\d{2}-?\d{2}$/, "");
+  // Clients append request options such as "(xhigh)" or "(1m)"; the price is the base model's.
+  const id = model.trim().toLowerCase().replace(/^(openai|anthropic)\//, "").replace(/\s*\([^)]*\)$/, "")
+    .replace(/-\d{4}-?\d{2}-?\d{2}$/, "");
   if (id === "claude-haiku-5-5") {
     return promptLength > 100_000 ? [0.5, 0.05, 2.5, 0.625] : [0.1, 0.01, 0.5, 0.125];
   }

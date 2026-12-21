@@ -37,6 +37,7 @@ const { upsertCodexQuotaCache } = await import("../src/server/repositories/quota
 const { codexQuotaFloorState } = await import("../src/server/services/codexQuota.ts");
 const { accountQuotaHeaders } = await import("../src/server/http/accountQuota.ts");
 const { getQuotaBurnReport } = await import("../src/server/services/quotaBurn.ts");
+const { recordQuotaSnapshots } = await import("../src/server/repositories/quotaSnapshots.ts");
 const { UsageTracker } = await import("../src/server/upstream/stream.ts");
 const { extractUsageFromClaudeMessage } = await import("../src/server/claude/chat.ts");
 const originalFetch = globalThis.fetch;
@@ -506,37 +507,59 @@ test("quota burn: per-cycle deltas with precision error, shared accounts, and sp
   assert.match(five.current.reason, /精度误差/);
 });
 
-test("credential costs follow reported weekly resets, isolate duplicate imports and flag partial records", () => {
-  const account = randomUUID(), id = credential(account), duplicate = credential(account);
-  const week = 7 * 86400_000;
-  const end = Math.floor(now / minute) * minute - 53 * minute;
-  const start = end - week + 4 * minute;
-  const read = () => getQuotaBurnReport("claude", id).costs;
-  assert.equal(read(), null);
-  headers(id, 0.1, 0.2, end + minute, end + week);
-  assert.equal(read().previous, null);
-  assert.match(read().current.warnings.join(), /推算/);
-  headers(id, 0.1, 0.2, end - minute, end);
-  headers(id, 0.1, 0.2, start - minute, start);
-  const log = (credentialId, at, model = "claude-opus-5-5") => appendRequestLog({
-    credentialId, startedAt: new Date(at).toISOString(), model, method: "POST", path: "/v1/messages",
-    requestType: "messages", stream: true, statusCode: 200, latencyMs: 1,
-    usage: { promptTokens: 100000, cachedTokens: 20000, cacheWriteTokens: 50000, completionTokens: 1000, totalTokens: 101000 },
-  });
-  log(id, start - 1);
-  log(id, start);
-  log(id, end - 1);
-  log(duplicate, end - 1);
-  log(id, end);
-  log(id, now + minute);
-  const costs = read();
-  assert.equal(costs.window, "7d");
-  assert.deepEqual(costs.previous, { from: new Date(start).toISOString(), to: new Date(end).toISOString(), costUsd: 0.788, warnings: [] });
-  assert.deepEqual(costs.current, { from: new Date(end).toISOString(), to: new Date(now).toISOString(), costUsd: 0.394, warnings: [] });
-  log(id, end - 2, "unpriced");
-  getLogDb().prepare("DELETE FROM request_logs WHERE started_at <= ?").run(new Date(start).toISOString());
-  assert.equal(read().previous.costUsd, 0.394);
-  assert.deepEqual(read().previous.warnings, ["日志未覆盖周期起点", "缺价：unpriced"]);
+test("cycle costs follow observed early resets, not stale schedules, and report what they leave out", () => {
+  now = Math.floor(Date.now() / minute) * minute;
+  const hour = 60 * minute, day = 24 * hour;
+  const id = randomUUID();
+  upsertCodexCredential({ id, email: "codex@example.invalid", accountId: randomUUID(), planType: "plus",
+    tokens: { access_token: "synthetic", refresh_token: "", id_token: "", expired: "2099-01-01T00:00:00Z", last_refresh: "" } });
+  const t0 = now - 3 * day;
+  const snap = (at, used, reset, windowId = "7d") => recordQuotaSnapshots("codex", id, [{ windowId, usedPercent: used, resetAt: reset }], at);
+  const k0 = t0 + 13 * hour, k1 = t0 + day + 20 * hour, k2 = t0 + 7 * day - 6 * minute, k3 = t0 + 8.5 * day;
+  // Two cycles reset early; both of their stale schedules fall inside later cycles.
+  snap(t0 - 6 * day, 5, k0); snap(t0 - 5 * day, 99, k0);
+  snap(t0 - 5 * day + hour, 0, k1); snap(t0 - hour, 100, k1);
+  snap(t0, 0, k2);
+  snap(t0 + 2 * hour, 100, k1); // an old replica answering late
+  snap(t0 + day + hour, 8, k2 + hour); // schedule moved, usage kept rising
+  snap(t0 + 1.5 * day - 3 * minute, 99, k2 + hour);
+  snap(t0 + 1.5 * day, 0, k3); snap(now - hour, 98, k3);
+  snap(t0 + hour, 40, now + hour, "5h");
+  const log = (at, model, prompt, cached, output, extra = {}) => appendRequestLog({ credentialId: id,
+    startedAt: new Date(at).toISOString(), model, method: "POST", path: "/v1/responses", requestType: "responses",
+    stream: true, statusCode: 200, latencyMs: 1, ...extra,
+    usage: { promptTokens: prompt, cachedTokens: cached, completionTokens: output, totalTokens: prompt + output } });
+  log(t0 - 30 * minute, "gpt-6-luna", 100_000, 0, 0); // between two snapshots of a reset: $0.01 left out
+  log(t0, "gpt-6.3-astra", 272_000, 272_000, 1_000); // short: $0.1488
+  log(t0 + 12 * hour, "openai/gpt-6.3-astra", 272_001, 272_000, 1_000); // long: $0.277616
+  log(t0 + 13 * hour, "gpt-6.3-astra", 0, 0, 0, { statusCode: 500 });
+  log(t0 + 1.5 * day, "gpt-6-luna", 100_000, 0, 0); // boundary: the new cycle only, $0.01
+  log(t0 + 1.5 * day + 7_000, "gpt-6.3-astra", 1_000, 0, 1_000); // $0.048
+  log(k1 + minute, "gpt-6-luna", 100_000, 0, 0); // $0.01
+  log(k1 + 2 * minute, "gpt-6-luna", 900_000, 0, 0, { requestType: "models" });
+  appendRequestLog({ credentialId: randomUUID(), startedAt: new Date(k1).toISOString(), model: "gpt-6.3-astra",
+    method: "POST", path: "/v1/responses", requestType: "responses", stream: true, statusCode: 200, latencyMs: 1,
+    usage: { promptTokens: 9_000_000, cachedTokens: 0, completionTokens: 0, totalTokens: 9_000_000 } });
+
+  const { window, previous, current } = getQuotaBurnReport("codex", id).costs;
+  const at = (value) => new Date(value).toISOString();
+  assert.equal(window, "7d");
+  assert.deepEqual([previous.from, previous.to, previous.source, previous.requests, previous.costUsd.toFixed(6)],
+    [at(t0), at(t0 + 1.5 * day - 3 * minute), "observed", 2, "0.426416"]);
+  assert.deepEqual(previous.startGap, { from: at(t0 - hour), to: at(t0), costUsd: 0.01, missingPrice: false });
+  assert.deepEqual(previous.endGap, { from: at(t0 + 1.5 * day - 3 * minute), to: at(t0 + 1.5 * day), costUsd: 0, missingPrice: false });
+  assert.equal(previous.emptyRequests, 1);
+  assert.deepEqual(previous.warnings, [`重置发生在 ${at(t0 - hour)} 至 ${at(t0)} 之间，其间费用未计入`]);
+  assert.deepEqual([current.from, current.to, current.source, current.scheduledEnd, current.requests, current.costUsd.toFixed(6)],
+    [at(t0 + 1.5 * day), at(now), "observed", at(k3), 3, "0.068000"]);
+  assert.deepEqual(current.warnings, []);
+
+  // Logs pruned past the start, and an unpriced model, make the amount partial.
+  log(now - 2 * hour, "custom-preview", 1_000, 0, 0);
+  getLogDb().prepare("DELETE FROM request_logs WHERE started_at < ?").run(at(t0 + 1.5 * day + 1));
+  const partial = getQuotaBurnReport("codex", id).costs.current;
+  assert.equal(partial.costUsd.toFixed(6), "0.058000");
+  assert.deepEqual(partial.warnings, ["缺价：custom-preview", "日志未覆盖周期起点"]);
 });
 
 test("quota burn: Codex WHAM and header samples with reset jitter share a cycle; a reset starts over", () => {

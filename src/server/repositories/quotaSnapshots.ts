@@ -101,11 +101,11 @@ function writeSnapshot(
 }
 
 export function listQuotaSnapshots(
-  provider: QuotaSnapshotProvider, subject: string, windowId: QuotaSnapshotWindow, since: number,
+  provider: QuotaSnapshotProvider, subject: string, windowId: QuotaSnapshotWindow, since: number, limit = -1,
 ) {
   return getLogDb().prepare(`SELECT reset_key, bucket, first_at, first_used, last_at, last_used,
       min_used, max_used, samples
     FROM quota_snapshots
     WHERE provider = ? AND subject = ? AND window_id = ? AND last_at >= ?
-    ORDER BY reset_key, bucket`).all(provider, subject, windowId, since) as unknown as QuotaSnapshotRow[];
+    ORDER BY reset_key, bucket LIMIT ?`).all(provider, subject, windowId, since, limit) as unknown as QuotaSnapshotRow[];
 }

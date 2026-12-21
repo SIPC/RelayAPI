@@ -95,7 +95,7 @@ test("price each request before grouping by local hour, key, credential and mode
   log({ ...base, prompt: 300000, cached: 280000, output: 10000 });
   log({ ...base, model: "claude-opus-5-5", prompt: 100000, cached: 20000, cacheWrite: 50000, output: 1000 });
   log({ ...base, key: "b", credential: "cred-2", model: "gpt-6-luna", prompt: 1000000 });
-  log({ ...base, key: "b", model: "gpt-6-luna", output: 2000000, at: "2026-10-02T16:00:00.000Z" });
+  log({ ...base, key: "b", model: "gpt-6-luna(xhigh)", output: 2000000, at: "2026-10-02T16:00:00.000Z" });
   const input = { date: "2026-10-09", timeZone: "Asia/Singapore" };
   const day = await getUsageRanking(input, now);
   assert.equal(day.totals.missingPrice, false);
@@ -103,7 +103,10 @@ test("price each request before grouping by local hour, key, credential and mode
   assert.deepEqual(day.byApiKey.map(r => [r.key, r.costUsd.toFixed(4)]), [["a", "1.6868"], ["b", "0.2000"]]);
   const week = await getUsageRanking({ ...input, days: 7 }, now);
   assert.deepEqual(week.byCredential.map(r => r.costUsd.toFixed(4)), ["2.6868", "0.2000"]);
-  assert.deepEqual(week.byModel.map(r => r.costUsd.toFixed(4)), ["1.2928", "1.2000", "0.3940"]);
+  // A request option suffix keeps its own row but uses the base model's price.
+  assert.deepEqual(week.byModel.map(r => [r.key, r.costUsd.toFixed(4), r.missingPrice]), [
+    ["openai/gpt-6.3-astra", "1.2928", false], ["gpt-6-luna(xhigh)", "1.0000", false],
+    ["claude-opus-5-5", "0.3940", false], ["gpt-6-luna", "0.2000", false]]);
   assert.deepEqual(week.byApiKey.map(r => r.costUsd.toFixed(4)), ["1.6868", "1.2000"]);
 });
 

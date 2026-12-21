@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { adminErrorMessage, getQuotaBurn, type QuotaBurnReport } from "@/lib/admin-api";
-import type { QuotaBurnEstimate, QuotaBurnTokens, QuotaBurnWindow } from "@/src/shared/types/entities";
+import type { QuotaBurnEstimate, QuotaBurnTokens, QuotaBurnWindow, QuotaCycleCost } from "@/src/shared/types/entities";
 
 type TokenKind = "input" | "cacheRead" | "cacheWrite" | "inputUnsplit" | "output";
 
@@ -78,7 +78,7 @@ export function QuotaBurnPanel({
               <div className="flex items-start justify-between gap-2 text-[11px] text-muted-foreground">
                 <span>
                   额度只有约 {formatPoints(report.windows.find((w) => w.resolution)?.resolution ?? 1)} 精度，±
-                  为取整误差。{report.shared_credentials > 1 && `额度分析合并同一订阅的 ${report.shared_credentials} 个凭据，费用仅计当前凭据。`}
+                  为取整误差。{report.shared_credentials > 1 && `同一订阅的 ${report.shared_credentials} 个凭据合并计算。`}
                   只统计经过 Relay 的 token。
                 </span>
                 <Button size="icon-xs" variant="ghost" aria-label="重新计算" disabled={loading} onClick={() => void load()}>
@@ -93,28 +93,48 @@ export function QuotaBurnPanel({
   );
 }
 
+const START_LABELS: Record<QuotaCycleCost["source"], string> = {
+  scheduled: "按计划重置",
+  observed: "提前重置，起点取新周期首条快照",
+  inferred: "起点按计划到期倒推",
+  expired: "计划重置已过，等待新额度数据",
+};
+
 function CycleCosts({ report: { costs } }: { report: QuotaBurnReport }) {
   return (
     <div className="grid gap-2 rounded-md border border-border/50 bg-background/55 p-2 text-xs">
       <div className="font-medium">API 折算费用 (USD) · {costs?.window === "5h" ? "5 小时窗口（暂无周额度）" : "7 天窗口"}</div>
-      {(["previous", "current"] as const).map(key => {
+      {(["previous", "current"] as const).map((key) => {
         const cycle = costs?.[key];
         const partial = !!cycle?.warnings.length;
         return (
           <div key={key} className="grid gap-0.5">
             <div className="flex flex-wrap justify-between gap-1">
               <span>{key === "previous" ? "上个已结束周期" : "本周期累计"}</span>
-              {cycle ? <b className="tabular-nums">
-                {partial ? "仅供参考 · " : ""}{partial && !cycle.costUsd ? "无法估算" :
-                  cycle.costUsd > 0 && cycle.costUsd < 0.01 ? "<$0.01" : `$${cycle.costUsd.toFixed(2)}`}
-              </b> : <span className="text-muted-foreground">缺少重置记录，边界未知</span>}
+              {cycle ? (
+                <b className="tabular-nums">{partial ? "仅供参考 · " : ""}{formatUsd(cycle.costUsd)}</b>
+              ) : <span className="text-muted-foreground">没有可用的重置记录</span>}
             </div>
-            {cycle && <div className="text-muted-foreground tabular-nums">{formatTime(cycle.from)} 至 {formatTime(cycle.to)}</div>}
-            {partial && <div className="break-all text-amber-700 dark:text-amber-400">非完整金额：{cycle.warnings.join("；")}</div>}
+            {cycle && (
+              <div className="text-muted-foreground tabular-nums">
+                {formatTime(cycle.from, true)} 至 {key === "current" ? "现在" : formatTime(cycle.to, true)}
+                {" · "}{formatNumber(cycle.requests)} 个有量请求
+                {cycle.emptyRequests > 0 && `（另 ${formatNumber(cycle.emptyRequests)} 个无用量，多为错误）`}
+                {" · "}{START_LABELS[cycle.source]}
+              </div>
+            )}
+            {partial && (
+              <div className="break-all text-amber-700 dark:text-amber-400">
+                非完整金额：{cycle.warnings.map((warning) => warning.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g,
+                  (at) => formatTime(at, true))).join("；")}
+              </div>
+            )}
           </div>
         );
       })}
-      <div className="text-[11px] text-muted-foreground">仅估算本凭据经 Relay 的用量，缓存写入按短时计价。重置时间精确到分钟 · {Intl.DateTimeFormat().resolvedOptions().timeZone}</div>
+      <div className="text-[11px] text-muted-foreground">
+        按实际观测到的额度回落划分周期，只估算本订阅凭据经 Relay 的用量，缓存写入按短时计价。时区 {Intl.DateTimeFormat().resolvedOptions().timeZone}
+      </div>
     </div>
   );
 }
@@ -224,8 +244,18 @@ function formatPoints(value: number) {
   return `${Number(value.toFixed(2))}%`;
 }
 
-function formatTime(value: string) {
+function formatTime(value: string, seconds = false) {
   const date = new Date(value);
   const pad = (part: number) => String(part).padStart(2, "0");
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+    + (seconds ? `:${pad(date.getSeconds())}` : "");
+}
+
+function formatUsd(value: number) {
+  return value > 0 && value < 0.01 ? "<$0.01"
+    : `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function formatNumber(value: number) {
+  return new Intl.NumberFormat("zh-CN").format(value);
 }

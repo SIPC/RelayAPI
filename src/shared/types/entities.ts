@@ -429,10 +429,28 @@ export interface QuotaBurnWindow {
   recent: QuotaBurnEstimate;
 }
 
-export interface QuotaCycleCost {
+// A reset seen only between two snapshots: requests in that gap are not
+// assigned to either cycle; their cost is reported here.
+export interface QuotaCycleGap {
   from: string;
   to: string;
   costUsd: number;
+  missingPrice: boolean;
+}
+
+// One quota cycle's API-equivalent cost. source says how its start was placed
+// (see parseQuotaCycles); warnings list every reason the amount is partial.
+export interface QuotaCycleCost {
+  from: string;
+  to: string;
+  source: "scheduled" | "observed" | "inferred" | "expired";
+  scheduledEnd: string | null;
+  costUsd: number;
+  // Requests with usage, and requests without (mostly errors), which cost nothing.
+  requests: number;
+  emptyRequests: number;
+  startGap: QuotaCycleGap | null;
+  endGap: QuotaCycleGap | null;
   warnings: string[];
 }
 

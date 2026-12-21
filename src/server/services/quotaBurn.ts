@@ -2,6 +2,7 @@ import "server-only";
 
 import { getLogDb } from "@/src/server/db/sqlite";
 import { HttpError } from "@/src/server/http/errors";
+import { parseQuotaCycles, type QuotaCycle } from "@/src/server/services/quotaCycles";
 import { PRICE_BANDS, PRICE_COLUMNS, standardCost, type PriceGroup } from "@/src/server/services/standardPricing";
 import { claudeQuotaAccountKey } from "@/src/server/repositories/claudeQuota";
 import { listClaudeCredentials } from "@/src/server/repositories/claudeCredentials";
@@ -10,11 +11,12 @@ import {
   listQuotaSnapshots, type QuotaSnapshotRow, type QuotaSnapshotWindow,
 } from "@/src/server/repositories/quotaSnapshots";
 import type {
-  QuotaBurnEstimate, QuotaBurnReport, QuotaBurnTokens, QuotaBurnWindow,
+  QuotaBurnEstimate, QuotaBurnReport, QuotaBurnTokens, QuotaBurnWindow, QuotaCycleCost,
 } from "@/src/shared/types/entities";
 
 const HOUR = 3_600_000;
 const LOOKBACK_MS: Record<QuotaSnapshotWindow, number> = { "5h": 7 * 24 * HOUR, "7d": 14 * 24 * HOUR };
+const WINDOW_MS: Record<QuotaSnapshotWindow, number> = { "5h": 5 * HOUR, "7d": 7 * 24 * HOUR };
 // A ratio whose range is wider than ±20% is shown as rough.
 const ROUGH_RELATIVE_ERROR = 0.2;
 const PRICE_WEIGHTS = {
@@ -22,7 +24,7 @@ const PRICE_WEIGHTS = {
   codex: { input: 1, cacheRead: 0.1, cacheWrite: null, output: 8 },
 } as const;
 
-type Cycle = { resetKey: number; rows: QuotaSnapshotRow[] };
+type Cycle = QuotaCycle & { resetKey: number };
 
 export function getQuotaBurnReport(provider: "claude" | "codex", credentialId: string, now = Date.now()): QuotaBurnReport {
   let subject: string;
@@ -45,77 +47,98 @@ export function getQuotaBurnReport(provider: "claude" | "codex", credentialId: s
     burnWindow(provider, subject, credentialIds, id, now));
   return {
     provider, credential_id: credentialId, generated_at: new Date(now).toISOString(),
-    costs: cycleCosts(provider, subject, credentialId, now),
+    costs: cycleCosts(provider, subject, credentialIds, now),
     shared_credentials: credentialIds.length, price_weights: PRICE_WEIGHTS[provider], windows,
   };
 }
 
-function cycleCosts(provider: "claude" | "codex", subject: string, credentialId: string, now: number): QuotaBurnReport["costs"] {
-  const db = getLogDb();
-  // Read reset history independently of the burn chart's shorter lookback.
-  // Three reset timestamps may span more than 14 days of observations.
-  const resets = db.prepare(`SELECT window_id, reset_key * 60000 AS end, MIN(first_at) AS seen
-    FROM quota_snapshots WHERE provider = ? AND subject = ? AND first_at <= ?
-    GROUP BY window_id, reset_key ORDER BY reset_key`).all(provider, subject, now) as
-    { window_id: QuotaSnapshotWindow; end: number; seen: number }[];
-  if (!resets.length) return null;
-  const window = resets.some(r => r.window_id === "7d") ? "7d" : "5h";
-  const duration = (window === "7d" ? 168 : 5) * HOUR;
-  const boundaries = resets.filter(r => r.window_id === window);
-  const last = boundaries.findLastIndex(r => r.end <= now);
-  const earliest = db.prepare("SELECT MIN(started_at) AS at FROM request_logs").get()?.at as string | null;
+// Both the cost card and the burn estimate select requests this way:
+// started_at in [from, to), so a request on a boundary belongs to the new
+// cycle, and model list calls are not usage.
+const REQUEST_RANGE = "started_at >= ? AND started_at < ? AND request_type <> 'models'";
 
-  function cost(index: number) {
-    const reset = boundaries[index];
-    if (!reset) return null;
-    const prior = boundaries[index - 1]?.end;
-    const warnings: string[] = [];
-    // Never extrapolate a previous cycle from a future reset alone. If only
-    // the end was observed, mark the nominal start as an approximation.
-    const inferred = !prior || reset.end - prior > duration + 15 * 60_000;
-    const start = inferred ? reset.end - duration : prior;
-    if (start >= now) return null;
-    if (inferred) warnings.push("缺少相邻重置记录，起点为推算值");
-    if (reset.end <= now - duration) warnings.push("快照已过期，无法确认是否为上个周期");
-    if (reset.seen < start - 60_000 || boundaries[index + 1]?.seen < reset.end - 60_000) {
-      warnings.push("重置记录重叠，边界不确定");
+// API-equivalent cost of the latest finished cycle and of the current one,
+// on the weekly window when the provider reports it. Each cycle's start is
+// placed by parseQuotaCycles; a reset seen only between two snapshots
+// leaves that gap's cost unassigned and reports it instead of guessing.
+function cycleCosts(provider: "claude" | "codex", subject: string, credentialIds: string[], now: number): QuotaBurnReport["costs"] {
+  const window = (["7d", "5h"] as const).find((id) => listQuotaSnapshots(provider, subject, id, 0, 1).length);
+  if (!window) return null;
+  const rows = listQuotaSnapshots(provider, subject, window, 0);
+  const cycles = parseQuotaCycles(rows, WINDOW_MS[window], quantizationStep(rows) ?? 1, now);
+  const earliest = (getLogDb().prepare("SELECT MIN(started_at) AS at FROM request_logs").get() as { at: string | null }).at;
+  const cost = (from: number, to: number) => priceRequests(credentialIds, from, to);
+
+  function period(index: number): QuotaCycleCost | null {
+    const cycle = cycles[index];
+    if (!cycle) return null;
+    const next = cycles[index + 1];
+    const end = next ? (next.gapFrom ?? next.start) : now;
+    const price = cost(cycle.start, end);
+    const warnings = [...price.warnings];
+    if (cycle.source === "inferred") warnings.unshift("最早的快照之前没有重置记录，起点按计划到期时间倒推");
+    if (cycle.source === "expired") warnings.unshift("已过计划重置时间，尚未收到新周期的额度数据");
+    if (cycle.source === "observed" && cycle.rows[0].first_used > (quantizationStep(rows) ?? 1)) {
+      warnings.unshift(`新周期首条快照已是 ${cycle.rows[0].first_used}%，起点可能更早`);
     }
-    const from = new Date(start).toISOString();
-    const to = new Date(Math.min(reset.end, now)).toISOString();
-    if (!earliest || earliest > from) warnings.push("日志未覆盖周期起点");
-    const groups = db.prepare(`SELECT model, ${PRICE_COLUMNS},
-        MAX(total_tokens = 0 OR total_tokens <> prompt_tokens + completion_tokens OR
-          prompt_tokens < cached_tokens + COALESCE(cache_write_tokens, 0)) AS incomplete,
-        MAX(cache_write_tokens IS NULL AND prompt_tokens > cached_tokens) AS unsplit
-      FROM request_logs INDEXED BY idx_request_logs_credential
-      WHERE credential_id = ? AND started_at >= ? AND started_at < ? AND request_type <> 'models'
-      GROUP BY ${PRICE_BANDS}`).all(credentialId, from, to) as (PriceGroup & { incomplete: number; unsplit: number })[];
-    let costUsd = 0;
-    const missing = new Set<string>();
-    for (const group of groups) {
-      const price = standardCost(group);
-      costUsd += price.costUsd;
-      if (price.missingPrice) missing.add(group.model.trim() || "未知模型");
+    if (!earliest || earliest > new Date(cycle.start).toISOString()) warnings.push("日志未覆盖周期起点");
+    const gap = (from: number | null, to: number) => {
+      if (from === null) return null;
+      const price = cost(from, to);
+      return { from: iso(from), to: iso(to), costUsd: price.costUsd, missingPrice: price.missingPrice };
+    };
+    const startGap = gap(cycle.gapFrom, cycle.start);
+    const endGap = next ? gap(next.gapFrom, next.start) : null;
+    for (const item of [startGap, endGap]) {
+      if (item && (item.costUsd > 0 || item.missingPrice)) {
+        warnings.push(`重置发生在 ${item.from} 至 ${item.to} 之间，其间费用未计入`);
+      }
     }
-    if (!groups.length) warnings.push("没有该凭据的请求记录");
-    if (groups.some(g => g.incomplete)) warnings.push("部分请求缺少完整用量");
-    if (provider === "claude" && groups.some(g => g.unsplit)) warnings.push("旧日志无法拆分缓存写入");
-    if (missing.size) warnings.push(`缺价：${[...missing].join("、")}`);
-    return { from, to, costUsd, warnings };
+    return {
+      from: iso(cycle.start), to: iso(end), source: cycle.source, scheduledEnd: cycle.resetKey === null ? null : iso(cycle.resetKey * 60_000),
+      costUsd: price.costUsd, requests: price.requests, emptyRequests: price.emptyRequests, startGap, endGap, warnings,
+    };
   }
-  return { window, previous: cost(last), current: cost(last + 1) };
+  const current = cycles.length - 1;
+  return { window, previous: period(current - 1), current: period(current) };
+}
+
+function iso(at: number) {
+  return new Date(at).toISOString();
+}
+
+function priceRequests(credentialIds: string[], from: number, to: number) {
+  const warnings: string[] = [];
+  const groups = getLogDb().prepare(`SELECT model, ${PRICE_COLUMNS}, COUNT(*) AS requests,
+      SUM(total_tokens = 0) AS empty,
+      MAX(cache_write_tokens IS NULL AND prompt_tokens > cached_tokens) AS unsplit
+    FROM request_logs INDEXED BY idx_request_logs_credential
+    WHERE credential_id IN (${credentialIds.map(() => "?").join(", ")}) AND ${REQUEST_RANGE}
+    GROUP BY ${PRICE_BANDS}`).all(...credentialIds, iso(from), iso(to)) as
+    (PriceGroup & { requests: number; empty: number; unsplit: number })[];
+  let costUsd = 0;
+  let requests = 0;
+  let empty = 0;
+  const missing = new Set<string>();
+  for (const group of groups) {
+    const price = standardCost(group);
+    costUsd += price.costUsd;
+    requests += group.requests - group.empty;
+    empty += group.empty;
+    if (price.missingPrice) missing.add(group.model.trim() || "未知模型");
+  }
+  if (groups.some((group) => group.unsplit && /claude/i.test(group.model))) warnings.push("旧日志无法拆分缓存写入");
+  if (missing.size) warnings.push(`缺价：${[...missing].join("、")}`);
+  return { costUsd, requests, emptyRequests: empty, missingPrice: missing.size > 0, warnings };
 }
 
 function burnWindow(
   provider: "claude" | "codex", subject: string, credentialIds: string[], id: QuotaSnapshotWindow, now: number,
 ): QuotaBurnWindow {
   const rows = listQuotaSnapshots(provider, subject, id, now - LOOKBACK_MS[id]);
-  const cycles: Cycle[] = [];
-  for (const row of rows) {
-    if (cycles.at(-1)?.resetKey !== row.reset_key) cycles.push({ resetKey: row.reset_key, rows: [] });
-    cycles.at(-1)!.rows.push(row);
-  }
   const resolution = quantizationStep(rows);
+  const cycles = parseQuotaCycles(rows, WINDOW_MS[id], resolution ?? 1, now)
+    .filter((cycle): cycle is Cycle => cycle.resetKey !== null);
   const latest = cycles.at(-1);
   const live = latest && latest.resetKey * 60_000 > now ? latest : undefined;
   const tokens = (from: number, to: number) => sumTokens(provider, credentialIds, from, to);
@@ -250,7 +273,7 @@ function sumTokens(provider: "claude" | "codex", credentialIds: string[], from: 
       COALESCE(SUM(completion_tokens), 0) AS output, SUM(cache_write_tokens) AS cache_write,
       COALESCE(SUM(CASE WHEN cache_write_tokens IS NULL THEN prompt_tokens - cached_tokens ELSE 0 END), 0) AS unsplit
     FROM request_logs INDEXED BY idx_request_logs_credential
-    WHERE credential_id IN (${credentialIds.map(() => "?").join(", ")}) AND started_at > ? AND started_at <= ?`)
+    WHERE credential_id IN (${credentialIds.map(() => "?").join(", ")}) AND ${REQUEST_RANGE}`)
     .get(...credentialIds, new Date(from).toISOString(), new Date(to).toISOString()) as Record<string, number | null>;
   const prompt = Number(row.prompt);
   const cacheRead = Number(row.cached);
