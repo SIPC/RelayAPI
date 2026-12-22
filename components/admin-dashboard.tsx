@@ -417,6 +417,11 @@ export function AdminDashboard({
   async function refreshDashboard() {
     setRefreshing(true);
     try {
+      // The overview is the slow part; it fills in on its own so credentials,
+      // quotas and logs are not held back by it.
+      void refreshOverviewStats().catch((error) => {
+        setOverviewError(adminErrorMessage(error));
+      });
       const snapshot = await getDashboardSnapshot({ requestLogLimit: 100 });
       setApiKeys(snapshot.apiKeys);
       setChannels(snapshot.channels);
@@ -427,8 +432,6 @@ export function AdminDashboard({
       setProxyPool(snapshot.proxyPool);
       setGlobalSettings(snapshot.globalSettings);
       setRequestLogs(snapshot.requestLogs);
-      if (calendar === browserCalendar()) setOverview({ calendar, stats: snapshot.overviewStats });
-      setOverviewError(null);
       setSnapshotTime(snapshot.generatedAt);
       toast.success("管理数据已刷新");
     } catch (error) {

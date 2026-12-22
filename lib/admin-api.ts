@@ -269,7 +269,6 @@ export type AdminDashboardSnapshot = {
   proxyPool: ProxyPoolRecord[];
   globalSettings: GlobalSettingsRecord;
   requestLogs: AdminDashboardRequestLogRow[];
-  overviewStats: AdminOverviewStats;
   generatedAt: number;
 };
 
@@ -755,7 +754,6 @@ export async function getDashboardSnapshot(
     proxyPool,
     globalSettings,
     requestLogs,
-    overviewStats,
   ] = await Promise.all([
     listApiKeys(),
     listChannels(),
@@ -766,7 +764,6 @@ export async function getDashboardSnapshot(
     listProxyPoolItems(),
     getGlobalSettings(),
     getRequestLogs(requestLogLimit),
-    getOverview({ fresh: true }),
   ]);
 
   return {
@@ -779,7 +776,6 @@ export async function getDashboardSnapshot(
     proxyPool,
     globalSettings,
     requestLogs,
-    overviewStats,
     generatedAt: Date.now(),
   };
 }

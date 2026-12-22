@@ -59,6 +59,19 @@ test("overview groups, p95 samples and first-token latency follow the documented
   assert.equal(stats.totals.totalTokens, 1200 + 1500 + 1 + 7);
   assert.equal(stats.totals.errorCount, 1);
   assert.equal(stats.totals.firstRequestAt, `${day(40)}T00:00:00.000Z`);
+  // Totals come from the window scan plus the rows before it; they must equal
+  // one aggregate over the whole table, including the 40-day-old row.
+  const direct = getLogDb().prepare(`SELECT COUNT(*) n, SUM(status_code >= 200 AND status_code < 400) ok,
+    SUM(stream) streams, SUM(prompt_tokens) prompt, SUM(cached_tokens) cached, AVG(latency_ms) avg_latency,
+    SUM(total_tokens) * 1000.0 / SUM(latency_ms) tps,
+    COUNT(DISTINCT NULLIF(api_key_id, '')) keys, COUNT(DISTINCT NULLIF(model, '')) models,
+    COUNT(DISTINCT NULLIF(channel_id, '')) channels, MAX(started_at) last FROM request_logs`).get();
+  assert.deepEqual([stats.totals.successCount, stats.totals.streamCount, stats.totals.promptTokens,
+    stats.totals.cachedTokens, stats.totals.avgLatencyMs, stats.totals.distinctApiKeyCount,
+    stats.totals.distinctModelCount, stats.totals.distinctChannelCount, stats.totals.lastRequestAt],
+  [direct.ok, direct.streams, direct.prompt, direct.cached, Math.round(direct.avg_latency), direct.keys,
+    direct.models, direct.channels, direct.last]);
+  assert.equal(stats.totals.tokensPerSecond, Math.round(direct.tps * 100) / 100);
   // Window-wide p95 over the newest 1000 requests: all from "big" today -> 1149.
   assert.equal(stats.totals.p95LatencyMs, 1149);
   // First-token samples come from the newest 500 requests, none of which has timings.

@@ -915,20 +915,31 @@ async function overviewSnapshot(now: number, fresh = false) {
   return adminOverview.pending;
 }
 
+// Runs beside relayed requests in the same process: every step is short and
+// yields, so quota reads and relaying never wait for a whole computation.
 async function computeAdminOverviewStats() {
-  const window = await scanOverviewWindow(overviewRecentStartedAt());
-  const totals = getOverviewTotals(window.samples);
+  const recentStartedAt = overviewRecentStartedAt();
+  const window = await scanOverviewWindow(recentStartedAt);
+  const totals = getOverviewTotals(window, recentStartedAt);
+  await yieldToEventLoop();
+  const byApiKey = getApiKeyUsageStats(window);
+  const byApiKeyModel = getApiKeyModelUsageStats(window);
+  await yieldToEventLoop();
   const common = {
     generatedAt: new Date().toISOString(),
     totals,
-    byApiKey: getApiKeyUsageStats(window),
-    byApiKeyModel: getApiKeyModelUsageStats(window),
+    byApiKey,
+    byApiKeyModel,
     byModel: getGroupedUsageStats(window, "model"),
     byChannel: getGroupedUsageStats(window, "channel_id"),
     byCredential: getGroupedUsageStats(window, "credential_id"),
     byRequestType: getGroupedUsageStats(window, "request_type"),
   };
   return localOverview(common, window.quarters);
+}
+
+function yieldToEventLoop() {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 const DEFAULT_CREDENTIAL_USAGE_WINDOW_SIZE = 50;
@@ -1081,52 +1092,68 @@ function isSuccessfulStatusCode(value: unknown) {
   return statusCode >= 200 && statusCode < 400;
 }
 
-function getOverviewTotals(samples: LatencySamples): AdminOverviewTotals {
-  const row = getLogDb()
+// The scan saw every row since recentStartedAt; older retained rows (only when
+// retention exceeds the 30-day window) are added with one indexed range read.
+function getOverviewTotals(window: OverviewWindow, recentStartedAt: string): AdminOverviewTotals {
+  const older = getLogDb()
     .prepare(
       `SELECT
         COUNT(*) AS request_count,
-        SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END) AS success_count,
-        SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS error_count,
-        SUM(stream) AS stream_count,
+        COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0) AS success_count,
+        COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) AS error_count,
+        COALESCE(SUM(stream), 0) AS stream_count,
         COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
         COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
         COALESCE(SUM(total_tokens), 0) AS total_tokens,
         COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-        COALESCE(AVG(latency_ms), 0) AS avg_latency_ms,
         COALESCE(SUM(latency_ms), 0) AS total_latency_ms,
-        COUNT(DISTINCT NULLIF(api_key_id, '')) AS distinct_api_key_count,
-        COUNT(DISTINCT NULLIF(model, '')) AS distinct_model_count,
-        COUNT(DISTINCT NULLIF(channel_id, '')) AS distinct_channel_count,
-        MIN(started_at) AS first_request_at,
-        MAX(started_at) AS last_request_at
-      FROM request_logs`,
+        MIN(started_at) AS first_request_at
+      FROM request_logs INDEXED BY idx_request_logs_started
+      WHERE started_at < ?`,
     )
-    .get() as Record<string, unknown> | undefined;
-  const requestCount = numberValue(row?.request_count);
-  const promptTokens = numberValue(row?.prompt_tokens);
-  const totalTokens = numberValue(row?.total_tokens);
-  const cachedTokens = numberValue(row?.cached_tokens);
-  const latencyStats = latencySampleStats(samples.get(latencySampleKey("all")));
+    .get(recentStartedAt) as Record<string, unknown>;
+  const all = window.all;
+  if (numberValue(older.request_count) > 0) {
+    // Distinct counts over the older rows need their own read; it only runs
+    // when retention is longer than the scanned window.
+    const distinct = getLogDb().prepare(
+      `SELECT NULLIF(api_key_id, '') AS api_key_id, NULLIF(model, '') AS model,
+         NULLIF(channel_id, '') AS channel_id
+       FROM request_logs INDEXED BY idx_request_logs_started WHERE started_at < ?
+       GROUP BY 1, 2, 3`,
+    ).all(recentStartedAt) as Array<Record<string, string | null>>;
+    for (const row of distinct) {
+      if (row.api_key_id) all.apiKeys.add(row.api_key_id);
+      if (row.model) all.models.add(row.model);
+      if (row.channel_id) all.channels.add(row.channel_id);
+    }
+  }
+  const sum = (field: typeof bucketFields[number]) => all.counts[field] + numberValue(older[field]);
+  const requestCount = sum("request_count");
+  const promptTokens = sum("prompt_tokens");
+  const totalTokens = sum("total_tokens");
+  const cachedTokens = sum("cached_tokens");
+  const totalLatency = sum("total_latency_ms");
+  const latencyStats = latencySampleStats(window.samples.get(latencySampleKey("all")));
   return {
     requestCount,
-    successCount: numberValue(row?.success_count),
-    errorCount: numberValue(row?.error_count),
-    streamCount: numberValue(row?.stream_count),
+    successCount: sum("success_count"),
+    errorCount: sum("error_count"),
+    streamCount: sum("stream_count"),
     promptTokens,
-    completionTokens: numberValue(row?.completion_tokens),
+    completionTokens: sum("completion_tokens"),
     totalTokens,
     cachedTokens,
     cacheHitRate: cacheHitRate(cachedTokens, promptTokens),
-    avgLatencyMs: Math.round(numberValue(row?.avg_latency_ms)),
+    avgLatencyMs: requestCount ? Math.round(totalLatency / requestCount) : 0,
     ...latencyStats,
     avgTokensPerRequest: average(totalTokens, requestCount),
-    tokensPerSecond: throughput(totalTokens, row?.total_latency_ms),
-    distinctApiKeyCount: numberValue(row?.distinct_api_key_count),
-    distinctModelCount: numberValue(row?.distinct_model_count),
-    distinctChannelCount: numberValue(row?.distinct_channel_count),
-    firstRequestAt: nullableString(row?.first_request_at),
-    lastRequestAt: nullableString(row?.last_request_at),
+    tokensPerSecond: throughput(totalTokens, totalLatency),
+    distinctApiKeyCount: all.apiKeys.size,
+    distinctModelCount: all.models.size,
+    distinctChannelCount: all.channels.size,
+    firstRequestAt: nullableString(older.first_request_at) ?? all.firstRequestAt,
+    lastRequestAt: all.lastRequestAt,
   };
 }
 
@@ -1450,12 +1477,20 @@ const OVERVIEW_GROUPINGS = {
 type OverviewGrouping = keyof typeof OVERVIEW_GROUPINGS;
 
 interface OverviewWindow {
+  // Totals over every scanned row, for the overview header.
+  all: {
+    counts: Record<typeof bucketFields[number], number>;
+    apiKeys: Set<string>; models: Set<string>; channels: Set<string>;
+    firstRequestAt: string | null; lastRequestAt: string | null;
+  };
   quarters: Map<number, DayBucket>;
   samples: LatencySamples;
   groups: Record<OverviewGrouping, Map<string, UsageAggregateRow>>;
 }
 
-const OVERVIEW_SCAN_CHUNK_SIZE = 2_000;
+// About 5 ms of reading and aggregating per chunk on production data, so a
+// relayed request or quota read waits at most that long behind the scan.
+const OVERVIEW_SCAN_CHUNK_SIZE = 500;
 
 function latencySampleKey(dimension: string, ...values: unknown[]) {
   return [dimension, ...values.map(textValue)].join("\u0000");
@@ -1465,6 +1500,8 @@ async function scanOverviewWindow(
   recentStartedAt: string,
 ): Promise<OverviewWindow> {
   const window: OverviewWindow = {
+    all: { counts: emptyBucket(), apiKeys: new Set(), models: new Set(), channels: new Set(),
+      firstRequestAt: null, lastRequestAt: null },
     quarters: new Map(),
     samples: new Map(),
     groups: Object.fromEntries(
@@ -1510,11 +1547,19 @@ async function scanOverviewWindow(
     const last = rows[rows.length - 1];
     cursorStartedAt = String(last.started_at);
     cursorRowId = Number(last.row_id);
-    await new Promise((resolve) => setImmediate(resolve));
+    await yieldToEventLoop();
   }
 }
 
 function addOverviewRow(window: OverviewWindow, row: LogRow) {
+  const { all } = window;
+  addCounts(all.counts, row);
+  if (row.api_key_id) all.apiKeys.add(String(row.api_key_id));
+  if (row.model) all.models.add(String(row.model));
+  if (row.channel_id) all.channels.add(String(row.channel_id));
+  // Newest first: the first row is the latest and every row may be the earliest.
+  all.lastRequestAt ??= String(row.started_at);
+  all.firstRequestAt = String(row.started_at);
   for (const [grouping, fieldsOf] of Object.entries(OVERVIEW_GROUPINGS)) {
     addUsage(window.groups[grouping as OverviewGrouping], fieldsOf(row), row);
   }

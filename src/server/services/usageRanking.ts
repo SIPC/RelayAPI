@@ -14,6 +14,9 @@ const PRICE_WEIGHTS = { input: 1, cacheRead: 0.1, cacheWrite: 1.25, output: 5 };
 const TODAY_TTL_MS = 15_000;
 const PAST_DAY_TTL_MS = HOUR;
 const ROW_MODEL_LIMIT = 5;
+// Day boundaries are whole UTC quarters, so slices of whole hours keep every
+// quarter group in one slice.
+const SLICE_MS = 2 * HOUR;
 
 // One local day of request_logs, grouped by UTC quarter hour (so time zones
 // with :30 and :45 offsets still map to whole local hours), key, credential
@@ -104,9 +107,10 @@ async function dayGroups(from: number, to: number, now: number) {
   const cacheKey = `${from}:${to}`;
   const cached = dayCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.groups;
-  // Let relay requests run between the days of a 7-day ranking.
-  await new Promise((resolve) => setImmediate(resolve));
-  const groups = getLogDb().prepare(`SELECT
+  // Read a busy day in slices on quarter boundaries (groups never span one)
+  // and yield between them, so relayed requests and other admin pages wait
+  // for one slice (a few ms), not a whole day.
+  const statement = getLogDb().prepare(`SELECT
       substr(started_at, 1, 14) || printf('%02d', CAST(substr(started_at, 15, 2) AS INTEGER) / 15 * 15) AS quarter,
       COALESCE(api_key_id, '') AS api_key_id, MAX(api_key_name) AS api_key_name,
       COALESCE(credential_id, '') AS credential_id, MAX(credential_email) AS credential_email, model,
@@ -114,8 +118,13 @@ async function dayGroups(from: number, to: number, now: number) {
       ${PRICE_COLUMNS}
     FROM request_logs INDEXED BY idx_request_logs_started
     WHERE started_at >= ? AND started_at < ? AND request_type <> 'models'
-    GROUP BY quarter, 2, 4, ${PRICE_BANDS}`)
-    .all(new Date(from).toISOString(), new Date(to).toISOString()) as DayGroup[];
+    GROUP BY quarter, 2, 4, ${PRICE_BANDS}`);
+  const groups: DayGroup[] = [];
+  for (let start = from; start < to; start += SLICE_MS) {
+    await new Promise((resolve) => setImmediate(resolve));
+    const end = Math.min(start + SLICE_MS, to);
+    groups.push(...statement.all(new Date(start).toISOString(), new Date(end).toISOString()) as DayGroup[]);
+  }
   for (const [key, entry] of dayCache) if (entry.expiresAt <= now) dayCache.delete(key);
   dayCache.set(cacheKey, { expiresAt: now + (to > now ? TODAY_TTL_MS : PAST_DAY_TTL_MS), groups });
   return groups;
