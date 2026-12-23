@@ -1,6 +1,6 @@
 import "server-only";
 
-// CPA 8289ec4c model capability snapshot used by the request adapter.
+// CPA 8289ec4c model capability snapshot, with 5.6 capabilities from v8.1.36.
 export const CLAUDE_MODEL_POLICIES: {
   id: string;
   thinking?: { min?: number; max?: number; zero_allowed?: boolean; dynamic_allowed?: boolean; disable_type?: string; levels?: string[] };
@@ -156,6 +156,24 @@ export const CLAUDE_MODEL_POLICIES: {
         "xhigh",
         "max"
       ]
+    },
+    "max_completion_tokens": 128000
+  },
+  {
+    "id": "claude-opus-5-6",
+    "thinking": {
+      "zero_allowed": false,
+      "dynamic_allowed": true,
+      "levels": ["low", "medium", "high", "xhigh", "max"]
+    },
+    "max_completion_tokens": 128000
+  },
+  {
+    "id": "claude-sonnet-5-6",
+    "thinking": {
+      "zero_allowed": false,
+      "dynamic_allowed": true,
+      "levels": ["low", "medium", "high", "xhigh", "max"]
     },
     "max_completion_tokens": 128000
   },

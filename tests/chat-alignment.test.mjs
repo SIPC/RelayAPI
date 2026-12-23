@@ -189,6 +189,47 @@ test("CC translated sampling is removed; forced tool use disables thinking and i
   assert.equal(result.output_config, undefined);
   assert.equal(result.context_management, undefined);
 });
+test("Claude 5.5 and 5.6 downgrade forced tool use without dropping thinking", () => {
+  for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "anthropic/claude-sonnet-5-6(high)"]) {
+    for (const type of ["any", "tool"]) {
+      const original = { model, max_tokens: 1000, thinking: { type: "adaptive" },
+        output_config: { effort: "high" }, tool_choice: { type, name: "lookup", disable_parallel_tool_use: true },
+        messages: [{ role: "user", content: "Find the answer" }] };
+      const result = prepare(original).payload;
+      assert.deepEqual(result.tool_choice, { type: "auto", disable_parallel_tool_use: true }, model);
+      assert.equal(result.thinking.type, "adaptive", model);
+      assert.equal(result.output_config.effort, "high", model);
+      assert.equal(original.tool_choice.type, type, "must not mutate caller input");
+    }
+  }
+  for (const model of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+    assert.equal(cc({ model, reasoning_effort: "xhigh" }).thinking.type, "adaptive");
+    assert.equal(cc({ model, reasoning_effort: "xhigh" }).output_config.effort, "xhigh");
+    assert.throws(() => cc({ model, reasoning_effort: "none" }), { code: "unsupported_thinking_effort" });
+  }
+});
+test("Claude removes only empty text blocks and newly empty assistant turns for the official upstream", () => {
+  const original = { model: "claude-sonnet-4-6", max_tokens: 100, prompt_cache_options: { mode: "explicit" },
+    messages: [
+      { role: "user", content: [{ type: "text", text: "Question" }] },
+      { role: "assistant", content: [{ type: "text", text: "" }] },
+      { role: "assistant", content: [{ type: "text", text: "" }, { type: "text", text: " " }] },
+      { role: "assistant", content: [{ type: "text", text: "" }, { type: "tool_use", id: "tool_1", name: "lookup", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "tool_1", content: "" }, { type: "text", text: "" }] },
+    ] };
+  const before = structuredClone(original);
+  for (const countTokens of [false, true]) {
+    const official = prepare(original, { baseUrl: "https://api.anthropic.com", countTokens }).payload;
+    assert.deepEqual(official.messages.filter((m) => m.role === "assistant").map((m) => m.content), [
+      [{ type: "text", text: " " }], [{ type: "tool_use", id: "tool_1", name: "lookup", input: {} }],
+    ]);
+    assert.deepEqual(official.messages.at(-1).content, [{ type: "tool_result", tool_use_id: "tool_1", content: "" }]);
+    const custom = prepare(original, { baseUrl: "https://gateway.example.invalid", countTokens }).payload;
+    assert.equal(custom.messages.filter((m) => m.role === "assistant").length, 3);
+    assert.equal(custom.messages.at(-1).content.at(-1).text, "");
+  }
+  assert.deepEqual(original, before);
+});
 test("CC native caller owns system, cache placement and valid sampling, while identity is rebound", () => {
   const sessionId = "20000000-0000-4000-8000-000000000002";
   const payload = {

@@ -712,7 +712,9 @@ test("Native Claude token counting keeps caller instructions in the counted payl
   mode = "normal";
   const { key, model } = setup("claude");
   const response = await handleClaudeCountTokens(request(key, {
-    model, system, messages: [{ role: "user", content: "Hi" }],
+    model, system, messages: [{ role: "user", content: "Hi" },
+      { role: "assistant", content: [{ type: "text", text: "" }] },
+      { role: "user", content: "Continue" }],
   }, "/v1/messages/count_tokens"));
   assert.equal(response.status, 200);
   assertQuota(response, "claude");
@@ -720,6 +722,8 @@ test("Native Claude token counting keeps caller instructions in the counted payl
   const call = calls.at(-1);
   assert.equal(call.path, "/v1/messages/count_tokens?beta=true");
   assert.ok(JSON.stringify(call.payload).includes(system));
+  assert.deepEqual(call.payload.messages.find((message) => message.role === "assistant").content,
+    [{ type: "text", text: "" }], "custom upstreams retain their own content validation policy");
   assert.equal(call.payload.stream, undefined);
   assert.equal(call.payload.max_tokens, undefined);
 });

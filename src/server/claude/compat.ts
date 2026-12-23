@@ -76,7 +76,7 @@ export function prepareClaudeOAuthUpstreamPayload(
   delete payload.prompt_cache_options;
   if (!input.countTokens) applyClaudeCredentialIdentity(payload, { accountId: input.accountId, deviceId: input.deviceId, sessionId });
   const { payload: withoutBetas, extraBetas } = extractAndRemoveBetas(payload);
-  payload = sanitizeClaudeMessagesForClaudeUpstream(withoutBetas);
+  payload = sanitizeClaudeMessagesForClaudeUpstream(withoutBetas, official);
   if (input.countTokens) {
     // Count only the business payload, including relocated caller instructions.
     delete payload.max_tokens;
@@ -142,7 +142,14 @@ function shouldUseShortCache(original: Record<string, unknown>, headers: Headers
 function disableThinkingIfToolChoiceForced(payload: Record<string, unknown>) {
   const toolChoice = recordValue(payload.tool_choice);
   const type = stringValue(toolChoice?.type);
-  if (type !== "any" && type !== "tool") {
+  if (!toolChoice || (type !== "any" && type !== "tool")) {
+    return payload;
+  }
+  // These models do not support forced tool use. Match the native name after
+  // applyClaudeModelOptions, and retain thinking instead of disabling it.
+  if (/^claude-(?:opus|sonnet)-5-(?:5|6)(?:-(?:high|reasoning))?(?:-\d{8})?(?:\[[^\[\]]+\])?$/.test(stringValue(payload.model).toLowerCase())) {
+    toolChoice.type = "auto";
+    delete toolChoice.name;
     return payload;
   }
   delete payload.thinking;
@@ -206,17 +213,24 @@ function normalizeCacheControlTTL(payload: Record<string, unknown>) {
 
 function sanitizeClaudeMessagesForClaudeUpstream(
   payload: Record<string, unknown>,
+  stripEmptyText: boolean,
 ) {
-  const messages = Array.isArray(payload.messages) ? payload.messages : [];
-  for (const message of messages) {
+  if (!Array.isArray(payload.messages)) return payload;
+  const messages = payload.messages;
+  payload.messages = messages.flatMap((message) => {
     const record = recordValue(message);
     if (!record || !Array.isArray(record.content)) {
-      continue;
+      return [message];
     }
-    record.content = record.content.flatMap((rawPart) => {
+    let removedEmptyText = false;
+    const content = record.content.flatMap((rawPart) => {
       const part = recordValue(rawPart);
       if (!part) {
         return [rawPart];
+      }
+      if (stripEmptyText && part.type === "text" && part.text === "") {
+        removedEmptyText = true;
+        return [];
       }
       if (
         part.type === "thinking" &&
@@ -229,7 +243,9 @@ function sanitizeClaudeMessagesForClaudeUpstream(
       }
       return [part];
     });
-  }
+    record.content = content;
+    return removedEmptyText && record.role === "assistant" && content.length === 0 ? [] : [message];
+  });
   return payload;
 }
 
