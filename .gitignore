@@ -19,6 +19,7 @@
 
 # production
 /build
+/bin/claude-transport
 
 # misc
 .DS_Store

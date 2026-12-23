@@ -12,7 +12,7 @@ import { observeClaudeContinuityResponse } from "@/src/server/claude/continuity"
 import { claudeCredentialInOverage, recordClaudeOverage } from "@/src/server/claude/cacheTtl";
 import { serverConfig } from "@/src/server/config/env";
 import { logServerError } from "@/src/server/http/errors";
-import { proxiedFetch } from "@/src/server/net/proxy";
+import { claudeTransportFetch } from "@/src/server/claude/transport";
 import {
   ensureFreshClaudeCredential,
   ensureClaudeRequestIdentity,
@@ -103,7 +103,7 @@ export async function claudeFetch(
   }
   const response =
     (await input.timing?.timeAsync("upstream_fetch", "Claude 上游 Fetch", () =>
-      proxiedFetch(
+      claudeTransportFetch(
         url,
         {
           method: "POST",
@@ -118,7 +118,7 @@ export async function claudeFetch(
         proxy,
       ),
     )) ??
-    (await proxiedFetch(
+    (await claudeTransportFetch(
       url,
       {
         method: "POST",

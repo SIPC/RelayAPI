@@ -21,6 +21,12 @@ for (const name of ["RELAY_GLOBAL_SOCKS_PROXY", "RELAY_GLOBAL_PROXY", "CODEX_PRO
 const projectRoot = new URL("../", import.meta.url);
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "server-only") return { url: "data:text/javascript,export {};", shortCircuit: true };
+  // These route tests intercept fetch to inspect the unified application profile.
+  // claude-transport.test.mjs exercises the real socket/uTLS transport separately.
+  if (specifier === "@/src/server/claude/transport") {
+    const proxy = new URL("src/server/net/proxy.ts", projectRoot).href;
+    return { url: `data:text/javascript,${encodeURIComponent(`export { proxiedFetch as claudeTransportFetch } from ${JSON.stringify(proxy)};`)}`, shortCircuit: true };
+  }
   if (specifier.startsWith("@/")) return nextResolve(new URL(specifier.slice(2) + ".ts", projectRoot).href, context);
   return nextResolve(specifier, context);
 } });

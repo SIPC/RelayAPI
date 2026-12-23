@@ -1,0 +1,14 @@
+The ClientHello specification, header-order lists and connection behavior in
+profile.go and transport.go are adapted from CLIProxyAPI at commit
+49290bdec9e0eb8fb5b0f7c37300e1de2c404daa, specifically
+internal/runtime/executor/helps/utls_client.go and proxy_helpers.go.
+The normalized ClientHello fixture in transport_test.go is adapted from
+internal/runtime/executor/helps/utls_client_test.go at the same revision.
+httpwire/ordered_conn.go and its tests are copied from internal/httpwire.
+These portions are covered by the MIT notice in LICENSE-CPA.
+
+https://github.com/router-for-me/CLIProxyAPI
+
+uTLS v1.8.2 is used as an established TLS implementation, without changes to
+cryptographic primitives or certificate verification. Its license and those of
+other module dependencies are distributed with their respective Go modules.

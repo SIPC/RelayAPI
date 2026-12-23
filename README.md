@@ -29,7 +29,7 @@ RelayAPI 是一个基于 Next.js App Router 的分层中继服务，用于管理
 
 ## 普通对话
 
-Codex OAuth 的会话和工具处理以 CPA `4bcc50d` 为对照，Claude OAuth 以 `8289ec4c` 为对照：
+Codex 和 Claude OAuth 以 CPA `49290bdec9e0` 为对照；Claude 保留 Relay 的统一客户端画像，不继承调用方画像：
 
 - `POST /v1/chat/completions`、`POST /v1/responses`：支持 Codex 和 Claude 模型；普通 HTTP 请求使用 HTTP 上游，按调用方选择返回 JSON 或 SSE，省略 `stream` 时返回 JSON。
 - `POST /v1/responses` 的大请求（声明长度或解压后达到 16 MiB）每进程同时处理 1 个，另可排队 2 个。流式请求收到上游响应头后即可放行下一个，不等待整个流结束。队满或等待超过 90 秒返回 `429 large_upload_busy` 和 `Retry-After: 15`。小请求不排队。
@@ -43,7 +43,10 @@ Codex OAuth 的会话和工具处理以 CPA `4bcc50d` 为对照，Claude OAuth �
 - Claude OAuth 请求支持 `anthropic/` 前缀及 Opus / Sonnet / Haiku 的点分版本号，例如 `anthropic/claude-opus-5-5`、`anthropic/claude-opus-5.5` 均发送为 `claude-opus-5-5`，也可附加 `(1m)`、`(high)` 等现有后缀。渠道和 Relay Key 白名单推荐配置规范名 `claude-opus-5-5`；别名不绕过授权。API Key 渠道仍使用配置中的精确模型名，不自动去前缀或改版本号。
 - Claude 普通转换请求采用最近可缓存消息的断点；订阅主线程用 1h TTL，账号处于额外付费用量（overage，由最近一次响应的 `anthropic-ratelimit-unified-*` 头判断，未知按非 overage）时与 Claude Code 一样退回 5m，调用方显式写的 TTL 保留；探测、标题助手与子代理（agent 头、parent_session_id 或 cc_is_subagent 标记）保持默认 5m 池，缓存写入从 2x 降到 1.25x。显式缓存模式保留调用方设置；只有 payload 真正带 1h 断点时才声明 `extended-cache-ttl-2025-04-11`。通过原生客户端识别后保留其系统提示和缓存布局，并重绑定所选上游凭据的账户和设备身份；识别接受 `x-app: cli` 与 `cli-bg`，UA 去掉 `(external, …)` 后缀仍视为 CLI，其余入口标签可用 `CLAUDE_NATIVE_ENTRYPOINTS` 放行。
 - 会话与账号的绑定不再跟随缓存 TTL：默认至少 `CLAUDE_SESSION_AFFINITY_TTL_MS`（默认 1 小时，按成功请求滑动续期）。此前 5m 断点会在停顿五分钟后把会话挪到别的账号，整段上下文重新冷写。
-- 默认客户端标识：Codex 取官方 CLI 版本 `codex-tui/0.179.0`；Claude Code 取官方 `2.1.332`（UA、`cc_version`、stainless 包 `0.128.0`，CPA 内置的是 `2.1.321`），运行时版本 `v26.3.0` 未能从官方二进制静态核实，仍保持原值。已有凭据、数据库设置或环境变量中的自定义 User-Agent 仍优先。
+- 默认客户端标识：Codex 使用 `codex-tui/0.179.0`；Claude Code 使用 CPA 的 `2.1.354`、stainless `0.128.0`、Node `v26.12.1` 和 MacOS/arm64 统一画像。已有凭据、数据库设置或环境变量中的自定义 User-Agent 仍优先。
+- 官方 Claude `/v1/messages` 与 `/v1/messages/count_tokens` 通过本机 Unix socket 交给 Go/uTLS 辅助进程，复用 CPA 的 Claude ClientHello、HTTP/1.1 头部顺序及大小写、TLS 会话缓存和 SOCKS 代理传输；响应保留流式背压和取消，支持 gzip、deflate、br、zstd 解压。传输缺失或崩溃时返回错误，不静默退回 Node TLS，也不自动重放已发送的推理请求。自定义 Claude 上游、OAuth 控制接口及 Codex 不走此辅助进程。
+
+本地开发、构建及完整测试需要 Go 1.24+，相应命令自动编译 `bin/claude-transport`；也可用 `pnpm build:claude-transport` 单独编译。使用预编译程序时，设置 `RELAY_CLAUDE_TRANSPORT_BINARY` 为其绝对路径。Docker 多阶段构建会编译并打包该程序，运行镜像不需要 Go。Next standalone 输出也包含默认路径的程序；使用外部自定义路径时需自行部署该文件。当前辅助进程使用 Unix socket，需要 Linux 或 macOS。
 
 回归验证使用临时数据库、合成凭据和本机模拟上游：`pnpm test`。实际账号可用性需要部署后验证。
 
