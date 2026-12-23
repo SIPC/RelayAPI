@@ -3,12 +3,13 @@
 import {
   alignClaudeBillingVersion, applyClaudeCredentialIdentity, applyClaudeModelOptions, claudePayloadHasOneHourCache, claudeSessionId,
   cloakClaudeRequest, isClaudeProbeOrHelperRequest, isClaudeSubagentRequest,
-  isNativeClaudeCodeRequest, normalizeClaudeSampling, relocateClaudeCountSystem,
+  isClaudeOfficialBaseUrl, isNativeClaudeCodeRequest, normalizeClaudeSampling, relocateClaudeCountSystem,
 } from "@/src/server/claude/wire";
 import {
   countCacheControls, enforceCacheControlLimit, ensureCacheControl, MAX_CACHE_CONTROL_BLOCKS,
 } from "@/src/server/claude/cacheControl";
 import { claudeCacheTtlFor } from "@/src/server/claude/cacheTtl";
+import { beginClaudeContinuity } from "@/src/server/claude/continuity";
 
 const CLAUDE_CCH_SEED = BigInt("0x4d659218e32a3268");
 const BILLING_CCH_PATTERN = /\bcch=([0-9a-f]{5});/;
@@ -19,6 +20,7 @@ export interface ClaudeOAuthPreparedPayload {
   extraBetas: string[];
   native: boolean;
   sessionId: string;
+  continuity?: ReturnType<typeof beginClaudeContinuity>;
 }
 
 export function prepareClaudeOAuthUpstreamPayload(
@@ -29,14 +31,17 @@ export function prepareClaudeOAuthUpstreamPayload(
     claudeUserAgent: string;
     accountId: string;
     deviceId: string;
+    credentialId?: string;
     sessionId?: string;
     countTokens?: boolean;
+    baseUrl?: string;
     // The credential's latest response put it on overage billing (see cacheTtl.ts).
     overage?: boolean;
   },
 ): ClaudeOAuthPreparedPayload {
   let payload = cloneRecord(inputPayload);
   const native = isNativeClaudeCodeRequest(input.sourceHeaders, payload, input.countTokens);
+  const official = isClaudeOfficialBaseUrl(input.baseUrl || "https://api.anthropic.com");
   const sessionId = input.sessionId || claudeSessionId(payload, input.sourceHeaders);
   // Standard Anthropic cache controls already express caller intent. Do not
   // require a Relay-only flag to keep their anchors, scope and default 5m TTL.
@@ -50,7 +55,8 @@ export function prepareClaudeOAuthUpstreamPayload(
     workload: input.sourceHeaders.get("x-cpa-claude-workload") || "",
   });
   payload = disableThinkingIfToolChoiceForced(payload);
-  if (!payload.thinking && !inputPayload.context_management) delete payload.context_management;
+  if (!input.countTokens) applyPreservedThinkingBinding(payload);
+  if ((!payload.thinking || !official) && inputPayload.context_management === undefined) delete payload.context_management;
   normalizeClaudeSampling(payload, native);
   if (!native && !explicitCache && !input.countTokens) payload = ensureCacheControl(payload);
   payload = enforceCacheControlLimit(payload, MAX_CACHE_CONTROL_BLOCKS);
@@ -79,7 +85,38 @@ export function prepareClaudeOAuthUpstreamPayload(
     delete payload.context_management;
     delete payload.diagnostics;
   }
-  return { ...signAnthropicMessagesPayload(payload, extraBetas), native, sessionId };
+  const continuity = input.credentialId && official && !input.countTokens && !isClaudeProbeOrHelperRequest(inputPayload)
+    ? beginClaudeContinuity(payload, input.credentialId, sessionId, native, isClaudeSubagentRequest(input.sourceHeaders, payload)) : undefined;
+  return { ...signAnthropicMessagesPayload(payload, extraBetas), native, sessionId, continuity };
+}
+
+// A relayed history can have a different prefix even with the same account.
+// Ask Anthropic to drop incompatible historical thinking rather than reject
+// the whole turn. Explicit caller behavior and unsupported modes stay intact.
+function applyPreservedThinkingBinding(payload: Record<string, unknown>) {
+  const model = stringValue(payload.model).toLowerCase();
+  if (!/^claude-(?:(?:opus|sonnet)-5-[56]|haiku-5[-.]5|fable-5[-.][12])(?:-|\[|$)/.test(model)) return;
+  const choice = recordValue(payload.tool_choice)?.type;
+  if (choice === "any" || choice === "tool") return;
+  const thinking = recordValue(payload.thinking);
+  if (payload.thinking !== undefined) {
+    const type = thinking?.type;
+    const adaptiveOnly = /^claude-(?:(?:opus|sonnet)-5-6|sonnet-5-5|haiku-5[-.]5)(?:-|\[|$)/.test(model);
+    if (type !== "adaptive" && (type !== "enabled" || adaptiveOnly)) return;
+    if (recordValue(thinking?.block_binding)?.prefix_mismatch_behavior !== undefined) return;
+  }
+  const replay = (Array.isArray(payload.messages) ? payload.messages : []).some((raw) => {
+    const message = recordValue(raw);
+    return Array.isArray(message?.content) && message.content.some((rawPart) => {
+      const part = recordValue(rawPart);
+      return (part?.type === "thinking" && Boolean(stringValue(part.signature))) ||
+        (part?.type === "redacted_thinking" && Boolean(stringValue(part.data)));
+    });
+  });
+  if (replay) payload.thinking = {
+    ...(thinking || { type: "adaptive" }),
+    block_binding: { ...(recordValue(thinking?.block_binding) || {}), prefix_mismatch_behavior: "drop_block" },
+  };
 }
 
 function walkCacheControls(value: unknown, visit: (control: Record<string, unknown>) => void) {

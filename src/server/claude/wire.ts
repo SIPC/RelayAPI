@@ -4,7 +4,7 @@ import { serverConfig } from "@/src/server/config/env";
 import { HttpError } from "@/src/server/http/errors";
 import { parseClaudeModelSuffixes } from "@/src/server/claude/modelSuffix";
 import { CLAUDE_MODEL_POLICIES } from "@/src/server/claude/modelPolicies";
-import { anthropicBodyBetas, requestedAnthropicBetas } from "@/src/server/upstream/anthropicBetas";
+import { requestedAnthropicBetas } from "@/src/server/upstream/anthropicBetas";
 
 type RecordValue = Record<string, unknown>;
 export const CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
@@ -37,6 +37,10 @@ export function legacyClaudeSystem(model: unknown) {
   const id = text(model);
   return /^(claude-(?:3-[357]|(?:haiku|sonnet|opus)-4(?:-|$)))/.test(id)
     && !/^claude-opus-4-[8-9]/.test(id);
+}
+export function isClaudeOfficialBaseUrl(baseUrl: string) {
+  const url = new URL(baseUrl);
+  return url.origin === "https://api.anthropic.com" && !url.username && !url.password;
 }
 function contentText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -171,7 +175,7 @@ export function isClaudeProbeOrHelperRequest(payload: RecordValue) {
   if (properties) return Boolean(properties.title) && Object.keys(properties).length === 1 && matched;
   return markers.some(matchesTitleHelper);
 }
-function isClaudeProbeRequest(payload: RecordValue) {
+export function isClaudeProbeRequest(payload: RecordValue) {
   const maxTokens = payload.max_tokens;
   if (typeof maxTokens !== "number" || maxTokens !== 1) return false;
   const tools = Array.isArray(payload.tools) ? payload.tools : [];
@@ -185,8 +189,10 @@ function isClaudeProbeRequest(payload: RecordValue) {
   const content = message.content;
   if (typeof content === "string") return probes.includes(content.trim());
   if (!Array.isArray(content)) return false;
-  const texts = content.map((part) => text(record(part)?.text)).filter(Boolean);
-  return texts.length === 1 && probes.includes(texts[0]);
+  const parts = content.filter((part) => !text(record(part)?.text).includes("<system-reminder>"));
+  if (parts.length !== 1) return false;
+  const part = record(parts[0]);
+  return probes.includes(text(part?.text)) || (text(part?.text) === "Hi" && part?.cache_control !== undefined);
 }
 function matchesTitleHelper(value: string) {
   return TITLE_HELPER_MARKERS.some((marker) => value.includes(marker));
@@ -298,7 +304,7 @@ function insertBeforeText(content: unknown, blocks: RecordValue[]) {
   return parts;
 }
 function claudeCliVersion(userAgent: string) {
-  return /claude-cli\/([\d.]+)/.exec(userAgent)?.[1] || "2.1.332";
+  return /claude-cli\/([\d.]+)/.exec(userAgent)?.[1] || "2.1.354";
 }
 // Claude Code's 3-character build fingerprint in cc_version, over its first user message.
 function claudeBuildHash(fingerprintText: string, version: string) {
@@ -400,10 +406,10 @@ export function cloakClaudeRequest(
   const thinking = record(payload.thinking);
   if (thinking && ["adaptive", "enabled"].includes(text(thinking.type))) {
     if (!payload.context_management) payload.context_management = { edits: [{ type: "clear_thinking_20251015", keep: "all" }] };
-    if (!thinking.display && /claude-(?:opus-5-5|fable-5-1|sonnet-5)/.test(text(payload.model))) thinking.display = "updates";
+    if (thinking.display === undefined && claudeModelUsesProgressDisplay(payload.model)) thinking.display = "updates";
   }
-  if (!payload.fallbacks && text(payload.model) === "claude-opus-5-5") payload.fallbacks = [{ model: "claude-opus-4-8" }];
-  if (!payload.fallbacks && text(payload.model) === "claude-fable-5-1") payload.fallbacks = [{ model: "claude-opus-5" }];
+  // CPA's cross-model refusal fallbacks are opt-in. A caller's own fallbacks
+  // stay intact; Relay must not silently select another model by default.
   return payload;
 }
 export function relocateClaudeCountSystem(payload: RecordValue, native: boolean) {
@@ -444,34 +450,60 @@ export function normalizeClaudeSampling(payload: RecordValue, native: boolean) {
 }
 // Relay owns the Claude Code client profile on OAuth, for native callers too: the
 // caller's betas only opt into features its body can use, never copied as a list.
-export function claudeBetas(payload: RecordValue, source: string | null, extra: string[]) {
+// Baseline and wire order follow CPA 49290bd / Claude Code 2.1.354. In particular,
+// role=system no longer enables mid-conversation-system without an explicit opt-in.
+export function claudeBetas(payload: RecordValue, source: string | null, extra: string[], headers = new Headers()) {
   const requested = requestedAnthropicBetas(source, extra);
-  const values = ["claude-code-20250219", "oauth-2025-04-20"];
+  const values: string[] = [];
   const add = (beta: string, condition = true) => { if (condition && !values.includes(beta)) values.push(beta); };
+  const probe = isClaudeProbeRequest(payload);
+  const helper = isClaudeProbeOrHelperRequest(payload);
+  const model = text(payload.model).toLowerCase();
+  const haiku55 = /^claude-haiku-5(?:-5|\.5)(?:-|\[|$)/.test(model);
+  const thinking = record(payload.thinking);
+  const progress = claudeModelUsesProgressDisplay(model);
+  const messages = (Array.isArray(payload.messages) ? payload.messages : []).map(record).filter((m): m is RecordValue => Boolean(m));
+  add("claude-code-20250219", !probe && !haiku55);
+  add("oauth-2025-04-20");
   add("context-1m-2025-08-07", requested.has("context-1m-2025-08-07"));
   add("interleaved-thinking-2025-05-14");
-  add("redact-thinking-2026-02-12", !record(payload.thinking)?.display);
-  for (const beta of ["thinking-token-count-2026-05-13", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05"]) add(beta);
+  add("redact-thinking-2026-02-12", thinking?.display === undefined);
+  add("context-management-2025-06-27");
+  add("prompt-caching-scope-2026-01-05");
+  add("claude-code-20250219", !probe && haiku55);
   const modern = !legacyClaudeSystem(payload.model);
-  const perTurn = /^claude-(?:opus-5-5|fable-5-1)/.test(text(payload.model));
-  add("mid-conversation-system-2026-04-07", modern);
+  const sonnet5 = /^claude-sonnet-5(?:-|\[|$)/.test(model) && !/^claude-sonnet-5-[56](?:-|\[|$)/.test(model);
+  const perTurn = progress && !sonnet5;
+  add("mid-conversation-system-2026-04-07", modern && requested.has("mid-conversation-system-2026-04-07"));
   add("per-turn-control-2026-07-01", perTurn || requested.has("per-turn-control-2026-07-01"));
-  add("timing-2026-09-09", requested.has("timing-2026-09-09"));
-  add("mid-conversation-tool-changes-2026-07-01", modern && !/^claude-sonnet-5(?:-|$)/.test(text(payload.model)));
+  add("timing-2026-09-09", requested.has("timing-2026-09-09") || (!haiku55 && perTurn &&
+    (record(payload.output_config)?.timing !== undefined || messages.some((m) => record(m.output_config)?.timing !== undefined))));
+  add("mid-conversation-tool-changes-2026-07-01", modern && !sonnet5);
+  add("inline-tools-2026-09-15", modern && (requested.has("inline-tools-2026-09-15") || messages.some((m) =>
+    Array.isArray(m.content) && m.content.some((part) => record(part)?.type === "tool_addition" && record(record(part)?.tool)?.definition !== undefined))));
   const tools = Array.isArray(payload.tools) ? payload.tools as RecordValue[] : [];
   add("advisor-tool-2026-03-01", tools.some((t) => text(t.type).startsWith("advisor_")) || requested.has("advisor-tool-2026-03-01"));
+  add("tool-provenance-2026-10-26", (!probe && !helper) || requested.has("tool-provenance-2026-10-26"));
+  add("thinking-token-count-2026-05-13", !probe || requested.has("thinking-token-count-2026-05-13"));
   add("advanced-tool-use-2025-11-20", tools.some((t) => text(t.type).startsWith("tool_search_tool_") || t.defer_loading || t.input_examples || t.allowed_callers) || requested.has("advanced-tool-use-2025-11-20"));
-  add("effort-2025-11-24", !text(payload.model).includes("haiku") && record(payload.thinking)?.type !== "disabled");
-  add("server-side-fallback-2026-06-01", Boolean(payload.fallbacks) || requested.has("server-side-fallback-2026-06-01"));
-  add("fallback-credit-2026-06-01", Boolean(payload.fallbacks || payload.fallback_credit_token) || requested.has("fallback-credit-2026-06-01"));
-  for (const beta of ["structured-outputs-2025-12-15", "thinking-binding-controls-2026-08-01", "thinking-display-updates-2026-08-18", "thinking-resumption-2026-07-17", "afk-mode-2026-01-31"]) {
-    add(beta, requested.has(beta) || (beta === "structured-outputs-2025-12-15" && Boolean(record(payload.output_config)?.format))
-      || (beta === "thinking-display-updates-2026-08-18" && record(payload.thinking)?.display === "updates")
-      || (beta === "thinking-binding-controls-2026-08-01" && Boolean(record(payload.thinking)?.block_binding)));
-  }
+  add("mid-conversation-system-clear-at-2026-08-21", modern && (progress || requested.has("mid-conversation-system-clear-at-2026-08-21") || messages.some((m) => m.clear_at !== undefined)));
+  add("effort-2025-11-24", !helper && (!model.includes("haiku") || haiku55) && thinking?.type !== "disabled");
+  add("dangerous-tool-use-2026-09-03", payload.safeguards !== undefined || requested.has("dangerous-tool-use-2026-09-03"));
+  add("server-side-fallback-2026-06-01", !helper && (payload.fallbacks !== undefined || requested.has("server-side-fallback-2026-06-01")));
+  add("fallback-credit-2026-06-01", payload.fallbacks !== undefined || payload.fallback_credit_token !== undefined || requested.has("fallback-credit-2026-06-01"));
+  add("structured-outputs-2025-12-15", record(payload.output_config)?.format !== undefined || requested.has("structured-outputs-2025-12-15"));
+  add("thinking-binding-controls-2026-08-01", thinking?.block_binding !== undefined || requested.has("thinking-binding-controls-2026-08-01") || (!helper && progress && thinking?.type !== "disabled"));
+  add("thinking-display-updates-2026-08-18", !helper && thinking?.type !== "disabled" && (thinking?.display === "updates" || requested.has("thinking-display-updates-2026-08-18")));
+  add("thinking-resumption-2026-07-17", requested.has("thinking-resumption-2026-07-17"));
   add("fast-mode-2026-02-01", payload.speed === "fast" || requested.has("fast-mode-2026-02-01"));
+  add("afk-mode-2026-01-31", requested.has("afk-mode-2026-01-31"));
+  add("extended-cache-ttl-2025-04-11", !helper && (!isClaudeSubagentRequest(headers, payload) || requested.has("extended-cache-ttl-2025-04-11") || hasOneHourMarker(payload)));
   add("prompt-caching-evict-2026-05-12", JSON.stringify(payload).includes('"evict_on_complete"') || requested.has("prompt-caching-evict-2026-05-12"));
-  add("cache-diagnosis-2026-04-07", Boolean(payload.diagnostics));
-  for (const beta of anthropicBodyBetas(payload, requested)) add(beta);
+  add("cache-diagnosis-2026-04-07", Boolean(record(payload.diagnostics)));
+  add("message-threads-2026-08-12", Boolean(record(payload.thread)) || requested.has("message-threads-2026-08-12"));
   return values.join(",");
+}
+
+export function claudeModelUsesProgressDisplay(model: unknown) {
+  return /^claude-(?:(?:opus|sonnet)-5-(?:5|6)|fable-5[-.][12]|haiku-5[-.]5|sonnet-5)(?:-|\[|$)/.test(text(model).toLowerCase());
 }

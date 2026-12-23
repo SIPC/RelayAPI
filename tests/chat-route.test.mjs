@@ -174,6 +174,95 @@ function setup(provider, model = provider === "claude" ? "claude-sonnet-4-6" : "
   const key = createApiKey({ channelAllowlist: [channel.id], modelAllowlist: [model] });
   return { id, channel, key, model };
 }
+
+test("Claude official transport keeps the unified profile and commits only completed conversation turns", async () => {
+  const { claudeFetch } = await import("../src/server/claude/client.ts");
+  const { id } = setup("claude");
+  const originalFetch = globalThis.fetch;
+  const captured = [];
+  let reply = () => Response.json({ type: "message", id: "msg_first", stop_reason: "tool_use" }, { headers: { "request-id": "req_first" } });
+  globalThis.fetch = async (url, init) => {
+    captured.push({ url, headers: new Headers(init.headers), payload: JSON.parse(init.body) });
+    return reply();
+  };
+  const send = (options = {}, content = [{ type: "tool_result", tool_use_id: "tool_one", content: "done" }]) => claudeFetch({ model: "claude-sonnet-5-6", max_tokens: 128,
+    messages: [{ role: "user", content }],
+  }, { credentialId: id, stream: true, sourceHeaders: new Headers({
+    "x-claude-code-session-id": "10000000-0000-4000-8000-000000000099",
+    "user-agent": "claude-cli/9.9.9", "x-stainless-runtime-version": "v99", "x-claude-code-environment-id": "caller-env",
+  }), ...options });
+  const billing = call => call.payload.system[0].text;
+  try {
+    await (await send()).response.text();
+    const first = captured.at(-1);
+    assert.equal(first.headers.get("accept"), "application/json");
+    assert.equal(first.headers.get("accept-encoding"), "gzip, deflate, br, zstd");
+    assert.equal(first.headers.get("user-agent"), "claude-cli/2.1.354 (external, cli)");
+    assert.equal(first.headers.get("x-stainless-runtime-version"), "v26.12.1");
+    assert.equal(first.headers.get("x-claude-code-environment-id"), null);
+    assert.equal(first.headers.get("x-claude-1p-request-class"), "main");
+    assert.equal(first.headers.get("x-claude-code-prompt-id"), /cc_prompt_id=([^;]+);/.exec(billing(first))[1]);
+    assert.deepEqual(first.payload.diagnostics, { previous_message_id: null });
+
+    reply = () => new Response('data: {"type":"message_start","message":{"id":"msg_truncated"}}\n\n', { headers: { "content-type": "text/event-stream" } });
+    await (await send()).response.text();
+    assert.deepEqual(captured.at(-1).payload.diagnostics, { previous_message_id: "msg_first" });
+    assert.match(billing(captured.at(-1)), /cc_prev_req=req_first;/);
+    assert.match(billing(captured.at(-1)), /cc_prompt_index=0; cc_turn_index=2;/);
+
+    reply = () => Response.json({ type: "message", id: "msg_older", stop_reason: "end_turn" });
+    const older = await send();
+    reply = () => new Response('data: {"type":"message_start","message":{"id":"msg_newer"}}\r\n\r\ndata: {"type":"message_stop"}\r\n\r\n', {
+      headers: { "content-type": "text/event-stream", "request-id": "req_newer" },
+    });
+    await (await send()).response.text();
+    await older.response.text();
+    reply = () => Response.json({ type: "message", id: "msg_check", stop_reason: "end_turn" });
+    await (await send()).response.text();
+    assert.deepEqual(captured.at(-1).payload.diagnostics, { previous_message_id: "msg_newer" });
+    assert.match(billing(captured.at(-1)), /cc_turn_index=3;/);
+
+    reply = () => new Response('data: {"type":"message_start","message":{"id":"msg_failed"}}\n\ndata: {"type":"error","error":{"type":"api_error"}}\n\ndata: {"type":"message_stop"}\n\n', {
+      headers: { "content-type": "text/event-stream" },
+    });
+    await (await send()).response.text();
+    reply = () => Response.json({ type: "message", id: "msg_next_prompt", stop_reason: "end_turn" });
+    await (await send({}, "A new human prompt")).response.text();
+    const next = captured.at(-1);
+    assert.deepEqual(next.payload.diagnostics, { previous_message_id: "msg_check" });
+    assert.match(billing(next), /cc_prompt_index=1; cc_turn_index=1;/);
+    assert.notEqual(next.headers.get("x-claude-code-prompt-id"), first.headers.get("x-claude-code-prompt-id"));
+
+    await (await send({ sourceHeaders: new Headers({ "x-claude-code-agent-id": "child-agent" }) })).response.text();
+    const subagent = captured.at(-1);
+    assert.equal(subagent.headers.get("x-claude-code-request-class"), null);
+    assert.equal(subagent.headers.get("x-claude-code-agent-id"), null);
+    assert.doesNotMatch(billing(subagent), /cc_turn_origin=|cc_prompt_index=|cc_turn_index=/);
+
+    await (await send({ upstreamPath: "/v1/messages/count_tokens" })).response.text();
+    const count = captured.at(-1);
+    assert.equal(count.headers.get("x-stainless-timeout"), null);
+    assert.equal(count.headers.get("x-claude-code-request-class"), null);
+    assert.equal(count.payload.diagnostics, undefined);
+
+    await (await send({ baseUrl: "https://custom.invalid" })).response.text();
+    const custom = captured.at(-1);
+    assert.equal(custom.headers.get("accept"), "text/event-stream");
+    assert.equal(custom.headers.get("accept-encoding"), "identity");
+    assert.equal(custom.headers.get("x-client-request-id"), null);
+    assert.equal(custom.payload.diagnostics, undefined);
+    assert.doesNotMatch(billing(custom), /cc_turn_index=/);
+
+    const other = setup("claude");
+    await (await send({ credentialId: other.id })).response.text();
+    assert.deepEqual(captured.at(-1).payload.diagnostics, { previous_message_id: null });
+    await (await send({ sourceHeaders: new Headers({ "x-claude-code-session-id": randomUUID() }) })).response.text();
+    assert.deepEqual(captured.at(-1).payload.diagnostics, { previous_message_id: null });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 function request(key, payload, url = "/v1/chat/completions", extra = {}) {
   return new Request("http://relay.invalid" + url, {
     method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + key.key, ...extra },
@@ -572,7 +661,7 @@ for (const protocol of ["chat", "responses"]) for (const stream of [false, true]
     assert.equal(identity.account_uuid, accountId);
     assert.equal(identity.session_id, call.headers["x-claude-code-session-id"]);
     assert.equal(identity.device_id, getClaudeCredentialWithTokens(id).metadata.device_ids[0]);
-    assert.equal(call.headers["user-agent"], "claude-cli/2.1.332 (external, cli)");
+    assert.equal(call.headers["user-agent"], "claude-cli/2.1.354 (external, cli)");
     assert.equal(call.headers["x-stainless-package-version"], "0.128.0");
     assert.ok(call.headers["anthropic-beta"].includes("extended-cache-ttl-2025-04-11"));
     assert.ok(!call.headers["anthropic-beta"].includes("fast-mode-2026-02-01"));
@@ -792,11 +881,11 @@ test("Native and converted Claude OAuth requests leave with Relay's Claude Code 
   const convertedCall = calls.at(-1);
 
   for (const call of [nativeCall, convertedCall]) {
-    assert.equal(call.headers["user-agent"], "claude-cli/2.1.332 (external, cli)");
+    assert.equal(call.headers["user-agent"], "claude-cli/2.1.354 (external, cli)");
     assert.equal(call.headers["anthropic-version"], "2023-06-01");
     assert.equal(call.headers["x-stainless-package-version"], "0.128.0");
     assert.equal(call.headers["x-stainless-os"], "MacOS");
-    assert.equal(call.headers["x-stainless-runtime-version"], "v26.3.0");
+    assert.equal(call.headers["x-stainless-runtime-version"], "v26.12.1");
     assert.equal(call.headers["x-stainless-timeout"], "600");
     for (const name of ["x-stainless-async", "x-claude-code-agent-id", "x-claude-remote-session-id", "x-client-app"]) {
       assert.equal(call.headers[name], undefined, name);
@@ -806,7 +895,7 @@ test("Native and converted Claude OAuth requests leave with Relay's Claude Code 
     assert.deepEqual(betas.slice(0, 2), ["claude-code-20250219", "oauth-2025-04-20"]);
     assert.ok(!betas.includes("unknown-future-2099-01-01"), "Unknown caller betas are not copied");
     const billing = call.payload.system[0].text;
-    assert.match(billing, /^x-anthropic-billing-header: cc_version=2\.1\.332\.[0-9a-f]{3}; cc_entrypoint=cli; cch=[0-9a-f]{5};/);
+    assert.match(billing, /^x-anthropic-billing-header: cc_version=2\.1\.354\.[0-9a-f]{3}; cc_entrypoint=cli; cch=[0-9a-f]{5};/);
     assert.equal(JSON.parse(call.payload.metadata.user_id).account_uuid, accountId);
   }
   assert.ok(nativeCall.headers["anthropic-beta"].split(",").includes("advisor-tool-2026-03-01"), "Body features keep their beta");

@@ -2,6 +2,7 @@ import "server-only";
 
 import { logServerError } from "@/src/server/http/errors";
 import {
+  getClaudeCredentialWithTokens,
   listClaudeCredentialsWithTokens,
   updateClaudeCredential,
 } from "@/src/server/repositories/claudeCredentials";
@@ -49,7 +50,13 @@ export async function refreshExpiringClaudeCredentials() {
   const autoDisable = getCodexAutoDisableRefreshExhaustedSetting();
   const credentials = listClaudeCredentialsWithTokens();
 
-  for (const credential of credentials) {
+  for (const snapshot of credentials) {
+    // Another credential in this snapshot may share a token just rotated above.
+    const credential = getClaudeCredentialWithTokens(snapshot.id);
+    if (!credential || credential.tokens.refresh_token !== snapshot.tokens.refresh_token ||
+        credential.tokens.last_refresh !== snapshot.tokens.last_refresh) {
+      continue;
+    }
     if (credential.metadata.token_refresh_exhausted === true) {
       maybeAutoDisableExhaustedCredential(credential, autoDisable);
       continue;
@@ -60,7 +67,10 @@ export async function refreshExpiringClaudeCredentials() {
     try {
       await refreshClaudeCredentialForScheduler(credential.id);
     } catch (error) {
-      recordScheduledRefreshFailure(credential, error, { now, autoDisable });
+      const current = getClaudeCredentialWithTokens(credential.id);
+      if (current && current.tokens.refresh_token === credential.tokens.refresh_token) {
+        recordScheduledRefreshFailure(current, error, { now, autoDisable });
+      }
     }
   }
 }

@@ -127,7 +127,9 @@ test("CC modern models relocate caller system into the first conversation turn",
   const result = prepare(cc({ model: "claude-opus-5-5" }));
   assert.equal(result.payload.messages[1].role, "system");
   assert.equal(result.payload.messages[1].content[0].text, system);
-  assert.deepEqual(result.payload.fallbacks, [{ model: "claude-opus-4-8" }]);
+  assert.equal(result.payload.fallbacks, undefined, "cross-model refusal fallback is opt-in in CPA");
+  const fallbacks = [{ model: "claude-opus-4-8" }];
+  assert.deepEqual(prepare(cc({ model: "claude-opus-5-5", fallbacks })).payload.fallbacks, fallbacks);
 });
 test("CC keeps one conversation identity as messages grow and separates distinct roots", () => {
   const original = cc();
@@ -212,12 +214,12 @@ test("CC copied User-Agent alone does not bypass the normal request pipeline", (
 });
 test("CC betas follow body features instead of the old unconditional list", () => {
   const payload = prepare(cc()).payload;
-  const normal = claudeBetas(payload, null, [], false).split(",");
+  const normal = claudeBetas(payload, null, []).split(",");
   assert.ok(normal.includes("oauth-2025-04-20"));
   assert.ok(normal.includes("extended-cache-ttl-2025-04-11"));
   assert.ok(!normal.includes("fast-mode-2026-02-01"));
   assert.ok(!normal.includes("structured-outputs-2025-12-15"));
-  const fast = claudeBetas({ ...payload, speed: "fast" }, null, [], false);
+  const fast = claudeBetas({ ...payload, speed: "fast" }, null, []);
   assert.ok(fast.includes("fast-mode-2026-02-01"));
 });
 test("Claude Responses conversion retains system and explicit cache settings", () => {
@@ -279,8 +281,8 @@ test("CC cache pool: main turns keep 1h while probes, title helpers and subagent
     const ttls = cacheControls(result.payload).map((control) => control.ttl);
     if (name === "main") assert.ok(ttls.length > 0 && ttls.every((ttl) => ttl === "1h"), name);
     else assert.ok(ttls.length > 0 && ttls.every((ttl) => ttl === undefined), name + " must stay on the 5m pool");
-    // Only a payload that really carries a 1h marker may advertise the 1h pool.
-    assert.equal(claudeBetas(result.payload, null, [], false).split(",").includes("extended-cache-ttl-2025-04-11"),
+    // CPA describes the OAuth main lane even when its markers use a shorter TTL.
+    assert.equal(claudeBetas(result.payload, null, [], headers).split(",").includes("extended-cache-ttl-2025-04-11"),
       name === "main", name);
   }
 });
@@ -362,4 +364,58 @@ test("CC native interactive cli request is left as the client sent it", () => {
   const result = prepare(structuredClone(original), { sourceHeaders: nativeHeaders("cli") });
   assert.deepEqual(result.payload.system.slice(1), original.system.slice(1));
   assert.match(result.payload.system[0].text, /cc_entrypoint=cli; cch=[0-9a-f]{5}; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;/);
+});
+
+test("Claude OAuth betas match CPA 49290bd's captured 2.1.351/354 feature order", () => {
+  // Independent wire expectation from CPA's claude_executor_cli_2321_test.go.
+  const expected = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,"
+    + "context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,"
+    + "mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,"
+    + "tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,"
+    + "mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,dangerous-tool-use-2026-09-03,"
+    + "thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,afk-mode-2026-01-31,"
+    + "extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,message-threads-2026-08-12";
+  for (const model of ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]) {
+    const body = { model, max_tokens: 128000, thinking: { type: "adaptive", display: "updates" },
+      messages: [{ role: "user", content: "say ok" }, { role: "system", content: [
+        { type: "tool_addition", tool: { type: "tool_definition", definition: { name: "lookup" } } },
+      ] }], tools: [{ name: "Read" }, { name: "lookup", defer_loading: true }, { type: "advisor_20260301", name: "advisor" }],
+      safeguards: { type: "dangerous_tool_use" }, thread: { type: "create" }, diagnostics: { previous_message_id: null } };
+    const want = model === "claude-haiku-5-5" ? expected.replace("claude-code-20250219,", "")
+      .replace("prompt-caching-scope-2026-01-05,", "prompt-caching-scope-2026-01-05,claude-code-20250219,") : expected;
+    assert.equal(claudeBetas(body, "afk-mode-2026-01-31,unknown-future-2099-01-01", []), want, model);
+  }
+  const probe = { model: "claude-haiku-4-5-20251001", max_tokens: 1, messages: [{ role: "user", content: "quota" }] };
+  assert.equal(claudeBetas(prepare(probe).payload, null, []),
+    "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05");
+});
+
+test("Claude preserved-thinking replay defaults binding only on supported model modes", () => {
+  const history = [{ role: "user", content: "Question" }, { role: "assistant", content: [
+    { type: "thinking", thinking: "Historical reasoning", signature: "EgE=" }, { type: "text", text: "Answer" },
+  ] }, { role: "user", content: "Continue" }];
+  for (const [model, mode, expected] of [
+    ["claude-opus-5-5", "adaptive", true], ["claude-opus-5-5", "enabled", true],
+    ["claude-sonnet-5-5", "enabled", false], ["claude-opus-5-6", "enabled", false],
+    ["claude-sonnet-5-6", "adaptive", true], ["claude-haiku-5-5", "between_tools", false],
+    ["claude-opus-4-6", "adaptive", false],
+  ]) {
+    const result = prepare({ model, max_tokens: 8192, thinking: { type: mode }, messages: history }).payload;
+    assert.equal(result.thinking.block_binding?.prefix_mismatch_behavior, expected ? "drop_block" : undefined, model + ":" + mode);
+    assert.deepEqual(result.messages.find((m) => m.role === "assistant").content, history[1].content);
+  }
+  const original = { model: "claude-sonnet-5-6", max_tokens: 8192, messages: history };
+  assert.deepEqual(prepare(original).payload.thinking, { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } });
+  original.thinking = { type: "adaptive", block_binding: { prefix_mismatch_behavior: "error", extra: "caller" } };
+  assert.deepEqual(prepare(original).payload.thinking.block_binding, original.thinking.block_binding);
+});
+
+test("Claude injects context edits only on the official upstream and preserves caller edits elsewhere", () => {
+  const original = { model: "claude-sonnet-5-6", thinking: { type: "adaptive" }, messages: [{ role: "user", content: "Question" }] };
+  assert.ok(prepare(original).payload.context_management);
+  for (const baseUrl of ["https://gateway.example.invalid", "https://api.anthropic.com:8443", "https://user@api.anthropic.com"]) {
+    assert.equal(prepare(original, { baseUrl }).payload.context_management, undefined, baseUrl);
+    const edits = { edits: [] };
+    assert.deepEqual(prepare({ ...original, context_management: edits }, { baseUrl }).payload.context_management, edits);
+  }
 });

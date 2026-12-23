@@ -125,7 +125,7 @@ test("subscriber main thread: default breakpoints go out on the 1h pool with its
   assert.ok(betas(call).includes("extended-cache-ttl-2025-04-11"));
 });
 
-test("overage: once the account is billed as overage the next request falls back to 5m and drops the 1h beta", async () => {
+test("overage: the next request uses 5m while retaining CPA's OAuth main-lane beta", async () => {
   resetClaudeOverageHints();
   const fx = fixture();
   rateLimit = {};
@@ -136,7 +136,7 @@ test("overage: once the account is billed as overage the next request falls back
   await send(fx);
   const during = await send(fx);
   assert.ok(ttls(during.payload).length >= 2 && ttls(during.payload).every((ttl) => ttl === "5m"), JSON.stringify(ttls(during.payload)));
-  assert.ok(!betas(during).includes("extended-cache-ttl-2025-04-11"), "5m needs no extended TTL beta");
+  assert.ok(betas(during).includes("extended-cache-ttl-2025-04-11"), "CPA's credential beta does not force a 1h cache write");
   // The 5m pool keeps the prefix bytes identical apart from the dropped ttl field.
   const strip = (body) => JSON.stringify(body).replaceAll(',"ttl":"1h"', "");
   assert.equal(strip(normal.payload.messages), strip(during.payload.messages));

@@ -28,9 +28,10 @@ export async function proxiedFetch(
   url: string,
   init: RequestInit = {},
   proxy: CredentialProxyConfig | null | undefined,
+  options: { retry?: boolean } = {},
 ): Promise<Response> {
   if (!proxy?.enabled) {
-    return fetchWithDnsRetry(url, init);
+    return options.retry === false ? fetch(url, init) : fetchWithDnsRetry(url, init);
   }
 
   const proxyKey = proxyUrl(proxy);
@@ -39,7 +40,7 @@ export async function proxiedFetch(
   try {
     return await doProxyFetch(url, init, proxyKey);
   } catch (error) {
-    if (!isRetryableProxyError(error)) {
+    if (options.retry === false || !isRetryableProxyError(error)) {
       throw wrapProxyError(proxy, error);
     }
 

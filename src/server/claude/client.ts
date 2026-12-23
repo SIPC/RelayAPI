@@ -4,9 +4,11 @@ import { withAccountQuotaHeaders } from "@/src/server/http/accountQuota";
 import { recordClaudeQuotaHeaders } from "@/src/server/services/claudeQuota";
 
 import crypto from "node:crypto";
-import { claudeBetas, claudeSessionAffinityTtlMs } from "@/src/server/claude/wire";
+import { claudeBetas, claudeSessionAffinityTtlMs, isClaudeOfficialBaseUrl, isClaudeProbeOrHelperRequest, isClaudeSubagentRequest, record, text } from "@/src/server/claude/wire";
+import { requestedAnthropicBetas } from "@/src/server/upstream/anthropicBetas";
 import { claudeChannelSession } from "@/src/server/services/channels";
 import { prepareClaudeOAuthUpstreamPayload } from "@/src/server/claude/compat";
+import { observeClaudeContinuityResponse } from "@/src/server/claude/continuity";
 import { claudeCredentialInOverage, recordClaudeOverage } from "@/src/server/claude/cacheTtl";
 import { serverConfig } from "@/src/server/config/env";
 import { logServerError } from "@/src/server/http/errors";
@@ -68,9 +70,11 @@ export async function claudeFetch(
     accessToken: credential.tokens.access_token,
     sourceHeaders: input.sourceHeaders,
     claudeUserAgent,
+    credentialId: credential.id,
     ...ensureClaudeRequestIdentity(credential),
     sessionId: input.channel && claudeChannelSession(input.channel)?.sessionId,
     countTokens: input.upstreamPath === "/v1/messages/count_tokens",
+    baseUrl: normalizeClaudeBaseUrl(input.baseUrl),
     overage: claudeCredentialInOverage(credential.id),
   });
   const prepared = input.timing ? input.timing.time("prepare_payload", "准备上游 Payload", prepare) : prepare();
@@ -89,6 +93,7 @@ export async function claudeFetch(
     sessionId: prepared.sessionId,
     payload: upstreamPayload,
     countTokens: input.upstreamPath === "/v1/messages/count_tokens",
+    baseUrl: normalizeClaudeBaseUrl(input.baseUrl),
   });
   const session = input.channel && claudeChannelSession(input.channel);
   if (session) {
@@ -135,7 +140,7 @@ export async function claudeFetch(
     logServerError(error, { operation: "claude.quota.record", metadata: { credentialId: credential.id } });
   }
   return {
-    response: withAccountQuotaHeaders(response, "claude", credential.id),
+    response: withAccountQuotaHeaders(observeClaudeContinuityResponse(response, prepared.continuity), "claude", credential.id),
     credential,
     upstreamPayload,
     upstreamRequestHeaders: headers,
@@ -205,17 +210,24 @@ function buildClaudeHeaders(
     sessionId: string;
     payload: Record<string, unknown>;
     countTokens: boolean;
+    baseUrl: string;
   },
 ) {
-  const beta = input.countTokens
+  let beta = input.countTokens
     ? "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,token-counting-2024-11-01"
-    : claudeBetas(input.payload, input.sourceHeaders.get("anthropic-beta"), input.extraBetas);
+    : claudeBetas(input.payload, input.sourceHeaders.get("anthropic-beta"), input.extraBetas, input.sourceHeaders);
+  if (input.countTokens && (requestedAnthropicBetas(input.sourceHeaders.get("anthropic-beta"), input.extraBetas).has("advisor-tool-2026-03-01") ||
+    (Array.isArray(input.payload.tools) && input.payload.tools.some((tool) => text(record(tool)?.type).startsWith("advisor_"))))) {
+    beta += ",advisor-tool-2026-03-01";
+  }
+  const official = isClaudeOfficialBaseUrl(input.baseUrl);
+  const customStream = input.stream && !official;
   const headers: Record<string, string> = {
     Authorization: `Bearer ${credential.tokens.access_token}`,
     "Content-Type": "application/json",
     Connection: "keep-alive",
-    Accept: input.stream ? "text/event-stream" : "application/json",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
+    Accept: customStream ? "text/event-stream" : "application/json",
+    "Accept-Encoding": customStream ? "identity" : "gzip, deflate, br, zstd",
     "Anthropic-Dangerous-Direct-Browser-Access": "true",
     "Anthropic-Version": "2023-06-01",
     "Anthropic-Beta": beta,
@@ -225,13 +237,24 @@ function buildClaudeHeaders(
     "X-Stainless-Lang": "js",
     "X-Stainless-Timeout": "600",
     "X-Claude-Code-Session-Id": input.sessionId,
-    "x-client-request-id": crypto.randomUUID(),
     "User-Agent": input.claudeUserAgent,
     "X-Stainless-Package-Version": serverConfig.claudeStainlessPackageVersion,
     "X-Stainless-Runtime-Version": serverConfig.claudeStainlessRuntimeVersion,
     "X-Stainless-Os": serverConfig.claudeStainlessOs,
     "X-Stainless-Arch": serverConfig.claudeStainlessArch,
   };
+  if (official) headers["x-client-request-id"] = crypto.randomUUID();
+  if (official && !input.countTokens && !isClaudeProbeOrHelperRequest(input.payload)) {
+    if (!isClaudeSubagentRequest(input.sourceHeaders, input.payload)) {
+      const version = /^claude-cli\/2\.1\.(\d+)/.exec(input.claudeUserAgent);
+      if (version && Number(version[1]) >= 345) headers["x-claude-1p-request-class"] = "main";
+      headers["x-claude-code-request-class"] = "main";
+    }
+    const first = Array.isArray(input.payload.system) ? record(input.payload.system[0]) : null;
+    const promptId = /\bcc_prompt_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12});/i.exec(text(first?.text))?.[1];
+    headers["x-claude-code-prompt-id"] = promptId || crypto.randomUUID();
+    headers["x-claude-code-sandy-plover"] = "[]";
+  }
   if (input.countTokens) delete headers["X-Stainless-Timeout"];
   return headers;
 }

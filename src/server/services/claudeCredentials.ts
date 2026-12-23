@@ -42,12 +42,17 @@ import type {
 } from "@/src/shared/types/entities";
 
 const AUTH_URL = "https://claude.ai/oauth/authorize";
-const TOKEN_URL = "https://api.anthropic.com/v1/oauth/token";
+const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
+const PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
+const ROLES_URL = "https://api.anthropic.com/api/oauth/claude_cli/roles";
 const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const OAUTH_SCOPE =
   "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 const OAUTH_STATE_TTL_MS = 15 * 60 * 1000;
-const DEFAULT_CLAUDE_USER_AGENT = "claude-cli/2.1.332 (external, cli)";
+const DEFAULT_CLAUDE_USER_AGENT = "claude-cli/2.1.354 (external, cli)";
+const refreshFlights = new Map<string, Promise<void>>();
+const uncertainRefreshTokens = new Set<string>();
+const refreshBlockedUntil = new Map<string, number>();
 const TOKEN_REFRESH_ERROR_PREFIX = "Claude token 自动刷新失败";
 const TOKEN_REFRESH_METADATA_KEYS = [
   "token_refresh_attempt_count",
@@ -111,7 +116,7 @@ function createAuthUrl(input: {
     client_id: CLIENT_ID,
     response_type: "code",
     redirect_uri: input.redirectUri,
-    scope: OAUTH_SCOPE,
+    scope: `org:create_api_key ${OAUTH_SCOPE}`,
     code_challenge: input.codeChallenge,
     code_challenge_method: "S256",
     state: input.state,
@@ -350,7 +355,7 @@ export async function ensureFreshClaudeCredential(id: string) {
     credential.expiresAt || credential.tokens.expired || "",
   );
   if (!Number.isFinite(expiresAt) || expiresAt > Date.now()) {
-    return credential;
+    return prepareClaudeCredentialIdentity(credential);
   }
   throw new HttpError(
     503,
@@ -535,14 +540,14 @@ export function importClaudeCredentialFromJson(
     stringValue(raw.id) ||
     createCredentialId({
       email: stringValue(raw.email),
-      accountId: stringValue(raw.account_id || raw.accountId),
+      accountId: stringValue(raw.account_uuid || raw.account_id || raw.accountId),
       tokens,
     });
   const metadata = objectValue(raw.metadata);
   const saved = upsertClaudeCredential({
     id,
     email: stringValue(raw.email),
-    accountId: stringValue(raw.account_id || raw.accountId),
+    accountId: stringValue(raw.account_uuid || metadata?.account_uuid || raw.account_id || raw.accountId),
     tokens,
     proxy: Object.hasOwn(raw, "proxy")
       ? normalizeCredentialProxyPatch(raw.proxy, null)
@@ -556,6 +561,11 @@ export function importClaudeCredentialFromJson(
       : {}),
     metadata: {
       ...(metadata || {}),
+      ...Object.fromEntries(
+        ["account_uuid", "organization_uuid", "organization_name", "organization_type", "rate_limit_tier", "claude_device_ids", "device_ids", "device_id", "skip_account_profile", "is_setup_token", "setup_token", "scope", "scopes"]
+          .filter((key) => Object.hasOwn(raw, key))
+          .map((key) => [key, raw[key]]),
+      ),
       imported_from: "web_upload",
       import_filename: options.filename,
       imported_at: new Date().toISOString(),
@@ -576,6 +586,7 @@ export function importClaudeCredentialFromJson(
   if (!saved) {
     throw new Error("Failed to import Claude credential");
   }
+  ensureClaudeRequestIdentity(saved);
   return publicClaudeCredential(saved);
 }
 
@@ -590,12 +601,12 @@ async function exchangeCodeForTokens(input: {
       await saveClaudeTokenResponse(
         await tokenRequest(
           {
-            code: input.code,
-            state: input.state,
             grant_type: "authorization_code",
-            client_id: CLIENT_ID,
+            code: input.code,
             redirect_uri: input.redirectUri,
+            client_id: CLIENT_ID,
             code_verifier: input.codeVerifier,
+            state: input.state,
           },
           null,
           null,
@@ -632,20 +643,33 @@ async function refreshClaudeCredentialWithTokens(id: string) {
       "Saved Claude credential does not contain a refresh token",
     );
   }
+  const refreshToken = credential.tokens.refresh_token;
+  const tokenKey = sha256(refreshToken);
+  const blockedUntil = refreshBlockedUntil.get(tokenKey) || 0;
+  if (blockedUntil > Date.now()) {
+    throw new HttpError(429, "claude_refresh_rate_limited", "Claude token refresh is temporarily rate limited", {
+      retryAt: new Date(blockedUntil).toISOString(),
+    });
+  }
+  refreshBlockedUntil.delete(tokenKey);
+  if (
+    uncertainRefreshTokens.has(tokenKey) ||
+    listClaudeCredentialsWithTokens().some(
+      (item) => item.metadata.claude_refresh_uncertain_token === tokenKey,
+    )
+  ) {
+    throw new HttpError(409, "claude_refresh_outcome_unknown", "Previous refresh outcome is unknown. Import fresh tokens or sign in again; replaying a possibly consumed refresh token is unsafe.");
+  }
   try {
-    const tokenResponse = await tokenRequest(
-      {
-        client_id: CLIENT_ID,
-        grant_type: "refresh_token",
-        refresh_token: credential.tokens.refresh_token,
-      },
-      credential.proxy,
-      credential.proxyPoolId,
-      credential.useGlobalProxy,
-    );
-    return clearClaudeTokenRefreshState(
-      await saveClaudeTokenResponse(tokenResponse, credential),
-    );
+    let flight = refreshFlights.get(tokenKey);
+    if (!flight) {
+      flight = refreshClaudeTokenOnce(credential, tokenKey);
+      refreshFlights.set(tokenKey, flight);
+      // Cleanup without creating an unhandled rejected finally() promise.
+      void flight.then(() => refreshFlights.delete(tokenKey), () => refreshFlights.delete(tokenKey));
+    }
+    await flight;
+    return getClaudeCredentialWithTokens(id)!;
   } catch (error) {
     logServerError(error, {
       operation: "claude.refresh_token",
@@ -653,6 +677,50 @@ async function refreshClaudeCredentialWithTokens(id: string) {
     });
     throw error;
   }
+}
+
+async function refreshClaudeTokenOnce(credential: ClaudeCredentialWithTokens, tokenKey: string) {
+  let tokenResponse: Record<string, unknown>;
+  try {
+    tokenResponse = await tokenRequest(
+      {
+        client_id: CLIENT_ID,
+        grant_type: "refresh_token",
+        refresh_token: credential.tokens.refresh_token,
+        scope: OAUTH_SCOPE,
+      },
+      credential.proxy,
+      credential.proxyPoolId,
+      credential.useGlobalProxy,
+    );
+  } catch (error) {
+    if (!(error instanceof HttpError && error.code === "claude_token_request_failed")) {
+      // A lost or undecodable response may already have consumed this token.
+      // Persist the guard, including on duplicate imports, across restarts.
+      uncertainRefreshTokens.add(tokenKey);
+      for (const item of listClaudeCredentialsWithTokens()) {
+        if (item.tokens.refresh_token === credential.tokens.refresh_token) {
+          updateClaudeCredential(item.id, { metadata: { ...item.metadata, claude_refresh_uncertain_token: tokenKey } });
+        }
+      }
+    }
+    throw error;
+  }
+  for (const item of listClaudeCredentialsWithTokens()) {
+    if (item.tokens.refresh_token === credential.tokens.refresh_token) {
+      clearClaudeTokenRefreshState(saveClaudeTokenResponse(tokenResponse, item));
+    }
+  }
+}
+
+function claudeOAuthHeaders() {
+  return {
+    Accept: "application/json, text/plain, */*",
+    "Content-Type": "application/json",
+    "User-Agent": "axios/1.15.2",
+    "Accept-Encoding": "gzip, compress, deflate, br",
+    Connection: "close",
+  };
 }
 
 async function tokenRequest(
@@ -665,23 +733,32 @@ async function tokenRequest(
     TOKEN_URL,
     {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "User-Agent": getEffectiveClaudeUserAgent(),
-      },
+      headers: claudeOAuthHeaders(),
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(serverConfig.requestTimeoutMs),
+      signal: AbortSignal.timeout(Math.min(serverConfig.requestTimeoutMs, 30_000)),
     },
     resolveClaudeCredentialProxy({
       proxy,
       proxyPoolId,
       useGlobalProxy: useGlobalProxyFallback,
     }),
+    { retry: false },
   );
   const text = await response.text();
-  const parsed = parseMaybeJson<Record<string, unknown>>(text) || { raw: text };
   if (!response.ok) {
+    if (response.status === 429 && body.grant_type === "refresh_token") {
+      const retryAfter = response.headers.get("retry-after")?.trim();
+      const retryAfterMs = response.headers.get("retry-after-ms")?.trim();
+      let delay = 5_000;
+      if (retryAfter) {
+        const seconds = Number(retryAfter);
+        const date = Date.parse(retryAfter);
+        if (Number.isFinite(seconds)) delay = seconds * 1000;
+        else if (Number.isFinite(date)) delay = date - Date.now();
+        else if (retryAfterMs && Number.isFinite(Number(retryAfterMs))) delay = Number(retryAfterMs);
+      } else if (retryAfterMs && Number.isFinite(Number(retryAfterMs))) delay = Number(retryAfterMs);
+      refreshBlockedUntil.set(sha256(stringValue(body.refresh_token)), Date.now() + clamp(delay, 5_000, 300_000));
+    }
     throw new HttpError(
       response.status,
       "claude_token_request_failed",
@@ -689,14 +766,117 @@ async function tokenRequest(
       {
         upstreamStatus: response.status,
         upstreamStatusText: response.statusText,
-        upstreamBody: parsed,
       },
     );
+  }
+  const parsed = objectValue(parseMaybeJson<unknown>(text));
+  if (!parsed || !stringValue(parsed.access_token)) {
+    throw new HttpError(502, "claude_token_response_invalid", "Claude token response is invalid");
+  }
+  const resolvedProxy = resolveClaudeCredentialProxy({ proxy, proxyPoolId, useGlobalProxy: useGlobalProxyFallback });
+  try {
+    const profile = objectValue(await fetchClaudeOAuthControlPlane(PROFILE_URL, stringValue(parsed.access_token), resolvedProxy));
+    const account = objectValue(profile?.account);
+    if (!stringValue(account?.uuid)) throw new Error("Invalid profile");
+    const organization = objectValue(profile?.organization);
+    parsed.account = { ...objectValue(parsed.account), uuid: stringValue(account?.uuid),
+      email_address: stringValue(account?.email) || stringValue(objectValue(parsed.account)?.email_address) };
+    const oldOrganization = objectValue(parsed.organization);
+    parsed.organization = {
+      uuid: stringValue(organization?.uuid) || stringValue(oldOrganization?.uuid),
+      name: stringValue(organization?.name) || stringValue(oldOrganization?.name),
+      organization_type: stringValue(organization?.organization_type),
+      rate_limit_tier: stringValue(organization?.rate_limit_tier),
+    };
+    parsed.profile_resolved = true;
+  } catch {
+    // Advisory failures must never discard rotated tokens or expose provider bodies.
+    console.warn("[RelayAPI][claude.oauth] Advisory profile lookup failed");
+  }
+  if (body.grant_type === "authorization_code") {
+    try {
+      await fetchClaudeOAuthControlPlane(ROLES_URL, stringValue(parsed.access_token), resolvedProxy);
+    } catch {
+      console.warn("[RelayAPI][claude.oauth] Advisory roles lookup failed");
+    }
   }
   return parsed;
 }
 
-async function saveClaudeTokenResponse(
+async function fetchClaudeOAuthControlPlane(url: string, accessToken: string, proxy: CredentialProxyConfig | null, timeoutMs = 30_000) {
+  const response = await proxiedFetch(url, {
+    method: "GET",
+    headers: { ...claudeOAuthHeaders(), Authorization: `Bearer ${accessToken}`, "Cache-Control": "no-cache" },
+    signal: AbortSignal.timeout(Math.min(serverConfig.requestTimeoutMs, timeoutMs)),
+  }, proxy);
+  if (!response.ok) throw new HttpError(response.status, "claude_oauth_lookup_failed", "OAuth control-plane lookup failed");
+  return JSON.parse(await response.text()) as unknown;
+}
+
+async function prepareClaudeCredentialIdentity(credential: ClaudeCredentialWithTokens) {
+  ensureClaudeRequestIdentity(credential);
+  if (!credential.tokens.access_token.includes("sk-ant-oat") ||
+      stringValue(credential.metadata.account_uuid) || credential.accountId) {
+    return credential;
+  }
+  const scopes = stringValue(credential.metadata.scopes || credential.metadata.scope).toLowerCase();
+  const setupToken = credential.metadata.skip_account_profile === true ||
+    credential.metadata.is_setup_token === true || credential.metadata.setup_token === true ||
+    (scopes && !scopes.includes("user:profile") && !scopes.includes("user:office"));
+  let profile: Record<string, unknown> | null = null;
+  if (!setupToken) {
+    try {
+      profile = objectValue(await fetchClaudeOAuthControlPlane(
+        PROFILE_URL, credential.tokens.access_token, resolveClaudeCredentialProxy(credential), 10_000,
+      ));
+      if (!stringValue(objectValue(profile?.account)?.uuid)) {
+        throw new HttpError(502, "claude_oauth_profile_invalid", "Claude OAuth profile is missing account UUID");
+      }
+    } catch (error) {
+      if (!(error instanceof HttpError && error.status === 403)) {
+        // Request preparation differs from login: without any stored account,
+        // non-scope lookup failures must surface rather than invent an identity.
+        throw new HttpError(502, "claude_oauth_profile_failed", "Unable to populate Claude OAuth account profile");
+      }
+    }
+  }
+  // Do not write a stale request snapshot over a concurrent token rotation.
+  const current = getClaudeCredentialWithTokens(credential.id);
+  if (!current) throw new HttpError(404, "claude_credential_not_found", "Claude credential not found");
+  if (stringValue(current.metadata.account_uuid) || current.accountId) return current;
+  const account = objectValue(profile?.account);
+  const organization = objectValue(profile?.organization);
+  const accountId = stringValue(account?.uuid) || stableClaudeAccountUUID(credential.id);
+  return upsertClaudeCredential({
+    id: current.id,
+    email: stringValue(account?.email) || current.email,
+    accountId,
+    tokens: current.tokens,
+    metadata: {
+      account_uuid: accountId,
+      claude_account_profile_checked_at: new Date().toISOString(),
+      ...(profile ? {
+        organization_uuid: stringValue(organization?.uuid) || current.metadata.organization_uuid,
+        organization_name: stringValue(organization?.name) || current.metadata.organization_name,
+        organization_type: stringValue(organization?.organization_type) || undefined,
+        rate_limit_tier: stringValue(organization?.rate_limit_tier) || undefined,
+      } : {}),
+    },
+  })!;
+}
+
+function stableClaudeAccountUUID(id: string) {
+  // CPA's UUIDv5 namespace and credential-ID seed, independent of token rotation.
+  const bytes = crypto.createHash("sha1")
+    .update(Buffer.from("6ba7b8129dad11d180b400c04fd430c8", "hex"))
+    .update(`cpa-claude-code-cli-account|auth-id|${id}`).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function saveClaudeTokenResponse(
   tokenResponse: Record<string, unknown>,
   previous: ClaudeCredentialWithTokens | null,
 ) {
@@ -723,9 +903,12 @@ async function saveClaudeTokenResponse(
     "";
   const accountId =
     stringValue(account?.uuid) ||
-    stringValue(organization?.uuid) ||
+    stringValue(previous?.metadata.account_uuid) ||
     previous?.accountId ||
     "";
+  const organizationType = stringValue(organization?.organization_type);
+  const previousOrganizationType = stringValue(previous?.metadata.organization_type);
+  const clearStaleTier = organizationType && previousOrganizationType && organizationType !== previousOrganizationType;
   const id = previous?.id || createCredentialId({ email, accountId, tokens });
   const saved = upsertClaudeCredential({
     id,
@@ -733,22 +916,34 @@ async function saveClaudeTokenResponse(
     accountId,
     tokens,
     metadata: {
-      organization_name: stringValue(organization?.name),
+      account_uuid: accountId || undefined,
+      organization_uuid: stringValue(organization?.uuid) || previous?.metadata.organization_uuid,
+      organization_name: stringValue(organization?.name) || previous?.metadata.organization_name,
+      organization_type: organizationType || (tokenResponse.profile_resolved ? undefined : previous?.metadata.organization_type),
+      rate_limit_tier: stringValue(organization?.rate_limit_tier) ||
+        (tokenResponse.profile_resolved || clearStaleTier ? undefined : previous?.metadata.rate_limit_tier),
       imported_from: previous?.metadata?.imported_from || undefined,
     },
   });
   if (!saved) {
     throw new Error("Failed to save Claude credential");
   }
+  ensureClaudeRequestIdentity(saved);
   return saved;
 }
 
 export function ensureClaudeRequestIdentity(credential: ClaudeCredentialWithTokens) {
-  const stored = credential.metadata.device_ids;
-  let deviceId = Array.isArray(stored) ? String(stored[0] || "") : String(credential.metadata.device_id || "");
-  if (!/^[a-f0-9]{64}$/i.test(deviceId)) {
-    deviceId = crypto.randomBytes(32).toString("hex");
-    credential.metadata = { ...credential.metadata, device_id: deviceId, device_ids: [deviceId] };
+  // Re-read before repairing: two requests may hold different stale snapshots.
+  credential.metadata = getClaudeCredentialWithTokens(credential.id)?.metadata || credential.metadata;
+  const stored = credential.metadata.claude_device_ids;
+  const candidates = [stored, credential.metadata.device_ids, [credential.metadata.device_id]];
+  const deviceId = candidates.flatMap((pool) => Array.isArray(pool) ? pool : [])
+    .filter((value): value is string => typeof value === "string")
+    .map((value) => value.trim().toLowerCase())
+    .find((value) => /^[a-f0-9]{64}$/.test(value)) || crypto.randomBytes(32).toString("hex");
+  if (!Array.isArray(stored) || stored.length !== 1 || stored[0] !== deviceId ||
+      credential.metadata.device_id !== deviceId || JSON.stringify(credential.metadata.device_ids) !== JSON.stringify([deviceId])) {
+    credential.metadata = { ...credential.metadata, claude_device_ids: [deviceId], device_id: deviceId, device_ids: [deviceId] };
     updateClaudeCredential(credential.id, { metadata: credential.metadata });
   }
   return { deviceId, accountId: String(credential.metadata.account_uuid || credential.accountId || "") };
@@ -1160,6 +1355,12 @@ function exportClaudeCredentialJson(credential: ClaudeCredentialWithTokens) {
     email: credential.email,
     account_id: credential.accountId,
     accountId: credential.accountId,
+    account_uuid: credential.metadata.account_uuid,
+    organization_uuid: credential.metadata.organization_uuid,
+    organization_name: credential.metadata.organization_name,
+    organization_type: credential.metadata.organization_type,
+    rate_limit_tier: credential.metadata.rate_limit_tier,
+    claude_device_ids: credential.metadata.claude_device_ids,
     access_token: credential.tokens.access_token,
     refresh_token: credential.tokens.refresh_token,
     expired: credential.tokens.expired,

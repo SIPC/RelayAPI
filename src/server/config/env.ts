@@ -150,11 +150,11 @@ export const serverConfig = {
   // running session to another account (cold cache) after a brief pause.
   claudeSessionAffinityTtlMs: intEnv("CLAUDE_SESSION_AFFINITY_TTL_MS", 3_600_000),
   claudeUserAgent:
-    process.env.CLAUDE_USER_AGENT || "claude-cli/2.1.332 (external, cli)",
+    process.env.CLAUDE_USER_AGENT || "claude-cli/2.1.354 (external, cli)",
   claudeStainlessPackageVersion:
     process.env.CLAUDE_STAINLESS_PACKAGE_VERSION || "0.128.0",
   claudeStainlessRuntimeVersion:
-    process.env.CLAUDE_STAINLESS_RUNTIME_VERSION || "v26.3.0",
+    process.env.CLAUDE_STAINLESS_RUNTIME_VERSION || "v26.12.1",
   claudeStainlessOs: process.env.CLAUDE_STAINLESS_OS || "MacOS",
   claudeStainlessArch: process.env.CLAUDE_STAINLESS_ARCH || "arm64",
   requestTimeoutMs: intEnv("REQUEST_TIMEOUT_MS", 300_000),
