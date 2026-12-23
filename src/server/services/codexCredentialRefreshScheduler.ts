@@ -2,18 +2,18 @@ import "server-only";
 
 import { logServerError } from "@/src/server/http/errors";
 import {
+  getCodexCredentialWithTokens,
   listCodexCredentialsWithTokens,
   updateCodexCredential,
 } from "@/src/server/repositories/codexCredentials";
-import { refreshCodexCredentialForScheduler } from "@/src/server/services/codexCredentials";
+import { codexOuterRefreshDueAt, codexSiwcRefreshDueAt, refreshCodexCredentialForScheduler } from "@/src/server/services/codexCredentials";
 import { getCodexAutoDisableRefreshExhaustedSetting } from "@/src/server/services/settings";
 import type { CodexCredentialWithTokens } from "@/src/shared/types/entities";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const REFRESH_LEAD_MS = 4 * DAY_MS;
 const RETRY_DELAY_MS = DAY_MS;
 const MAX_REFRESH_ATTEMPTS = 3;
-const SCHEDULER_INTERVAL_MS = 60 * 60 * 1000;
+const SCHEDULER_INTERVAL_MS = 60 * 1000;
 const TOKEN_REFRESH_ERROR_PREFIX = "Codex token 自动刷新失败";
 
 type SchedulerState = {
@@ -49,7 +49,9 @@ export async function refreshExpiringCodexCredentials() {
   const autoDisable = getCodexAutoDisableRefreshExhaustedSetting();
   const credentials = listCodexCredentialsWithTokens();
 
-  for (const credential of credentials) {
+  for (const snapshot of credentials) {
+    const credential = getCodexCredentialWithTokens(snapshot.id);
+    if (!credential) continue;
     if (credential.metadata.token_refresh_exhausted === true) {
       maybeAutoDisableExhaustedCredential(credential, autoDisable);
       continue;
@@ -60,7 +62,8 @@ export async function refreshExpiringCodexCredentials() {
     try {
       await refreshCodexCredentialForScheduler(credential.id);
     } catch (error) {
-      recordScheduledRefreshFailure(credential, error, { now, autoDisable });
+      const current = getCodexCredentialWithTokens(credential.id);
+      if (current) recordScheduledRefreshFailure(current, error, { now, autoDisable });
     }
   }
 }
@@ -89,13 +92,8 @@ function shouldAttemptScheduledRefresh(
   if (!credential.enabled) {
     return false;
   }
-  const expiresAt = Date.parse(
-    credential.expiresAt || credential.tokens.expired || "",
-  );
-  if (!Number.isFinite(expiresAt)) {
-    return false;
-  }
-  if (expiresAt - now > REFRESH_LEAD_MS) {
+  const siwcDue = codexSiwcRefreshDueAt(credential) <= now;
+  if (!siwcDue && !(codexOuterRefreshDueAt(credential) <= now)) {
     return false;
   }
 

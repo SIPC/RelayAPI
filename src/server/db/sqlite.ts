@@ -567,6 +567,14 @@ function migrateMainDb(db: DatabaseSync) {
       lease_until INTEGER NOT NULL DEFAULT 0
     ) STRICT;
   `);
+  applyMigration(db, "017_codex_oauth_rotation", `
+    ALTER TABLE oauth_pending_states ADD COLUMN context_json TEXT NOT NULL DEFAULT '{}';
+    CREATE TABLE codex_refresh_journal (
+      token_key TEXT PRIMARY KEY,
+      receipt_envelope TEXT,
+      created_at TEXT NOT NULL
+    ) STRICT;
+  `);
 }
 
 function migrateLogDb(db: DatabaseSync) {

@@ -3059,6 +3059,7 @@ function CredentialsSection({
   onUpdated: (credential: CodexCredentialRecord) => void;
 }) {
   const [oauthOpen, setOauthOpen] = React.useState(false);
+  const [siwcTarget, setSiwcTarget] = React.useState<CodexCredentialRecord | null>(null);
   const [pendingId, setPendingId] = React.useState<string | null>(null);
   const [uploadingCredential, setUploadingCredential] = React.useState(false);
   const [exportingCredentials, setExportingCredentials] = React.useState(false);
@@ -3556,6 +3557,35 @@ function CredentialsSection({
                           )}
                           重置健康度
                         </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={pendingId === credential.id}
+                          onClick={() => setSiwcTarget(credential)}
+                        >
+                          {credential.metadata.siwc_connected ? "重新绑定 SIWC" : "绑定 SIWC"}
+                        </Button>
+                        {credential.metadata.siwc_connected === true && (
+                          <label className="flex items-center gap-2 text-xs">
+                            <Switch
+                              size="sm"
+                              checked={credential.metadata.use_siwc === true}
+                              disabled={pendingId === credential.id}
+                              onCheckedChange={async (checked) => {
+                                setPendingId(credential.id);
+                                try {
+                                  onUpdated(await updateCredentialRouting(credential.id, { useSiwc: checked }));
+                                } catch (error) {
+                                  toast.error(adminErrorMessage(error));
+                                } finally {
+                                  setPendingId(null);
+                                }
+                              }}
+                            />
+                            使用 SIWC
+                          </label>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-2 text-sm">
@@ -3624,6 +3654,16 @@ function CredentialsSection({
         onCompleted={onRefreshData}
         provider="codex"
       />
+      {siwcTarget && (
+        <OAuthDialog
+          key={siwcTarget.id}
+          open
+          onOpenChange={(open) => { if (!open) setSiwcTarget(null); }}
+          onCompleted={onRefreshData}
+          provider="codex"
+          siwcCredentialId={siwcTarget.id}
+        />
+      )}
     </>
   );
 }
@@ -5928,19 +5968,23 @@ function OAuthDialog({
   onOpenChange,
   open,
   provider,
+  siwcCredentialId,
 }: {
   onCompleted: () => Promise<unknown>;
   onOpenChange: (open: boolean) => void;
   open: boolean;
   provider: "codex" | "claude" | "antigravity";
+  siwcCredentialId?: string;
 }) {
   const [pending, setPending] = React.useState(false);
   const [session, setSession] = React.useState<OAuthStartResponse | null>(null);
   const [callbackUrl, setCallbackUrl] = React.useState("");
 
-  const providerLabel = channelProviderLabel(provider);
+  const providerLabel = siwcCredentialId ? "Sign in with ChatGPT (SIWC)" : channelProviderLabel(provider);
   const callbackPlaceholder =
-    provider === "antigravity"
+    siwcCredentialId
+      ? "http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=..."
+      : provider === "antigravity"
       ? "http://localhost:51121/oauth-callback?code=...&state=..."
       : provider === "claude"
       ? "http://localhost:54545/callback?code=...&state=..."
@@ -5950,7 +5994,7 @@ function OAuthDialog({
     setPending(true);
     try {
       const start = { claude: startClaudeOAuth, codex: startCodexOAuth, antigravity: startAntigravityOAuth }[provider];
-      const started = await start();
+      const started = siwcCredentialId ? await startCodexOAuth({ mode: "siwc", credentialId: siwcCredentialId }) : await start();
       setSession(started);
       toast.success("OAuth 链接已生成");
     } catch (error) {
@@ -5985,13 +6029,14 @@ function OAuthDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-3xl">
         <form className="grid gap-4" onSubmit={finishOAuth}>
           <DialogHeader>
             <DialogTitle>连接 {providerLabel} 账号</DialogTitle>
             <DialogDescription>
-              先生成 OAuth 链接并在浏览器打开，授权完成后把 callback URL 或
-              query string 粘贴回来完成保存。
+              {siwcCredentialId
+                ? "为当前 Codex 账号绑定第二组授权。非原生请求使用 OpenAI API；原生 Codex 请求仍保留原有后端。生成链接后，请使用同一账号授权并粘贴完整 callback URL，首次绑定需包含 client_id。"
+                : "先生成 OAuth 链接并在浏览器打开，授权完成后把 callback URL 或 query string 粘贴回来完成保存。"}
             </DialogDescription>
           </DialogHeader>
 

@@ -30,6 +30,7 @@ import {
   chatCompletionsToCodex,
   codexFetch,
   codexJson,
+  codexUseSiwc,
   codexResponseToChatCompletion,
   copyUpstreamHeaders,
   extractUsageFromCodexResponse,
@@ -234,10 +235,11 @@ export async function handleOpenAIResponses(request: Request) {
       });
     }
     const stream = Boolean(input.stream);
+    const publicApi = codexUseSiwc(selected.credential, request.headers);
     const payload = timing.time("normalize_payload", "规范化请求 Payload", () =>
-      normalizeResponsesPayload(input!, { stream: true }),
+      publicApi ? { ...input!, stream: true } : normalizeResponsesPayload(input!, { stream: true }),
     );
-    applySessionInstructions(payload, input, request.headers, apiKey.id);
+    if (!publicApi) applySessionInstructions(payload, input, request.headers, apiKey.id);
     const promptCacheKey = codexSessionKey(apiKey.id, request.headers, input, payload, "responses");
     if (stream) {
       return await forwardCodexStream({
@@ -259,6 +261,7 @@ export async function handleOpenAIResponses(request: Request) {
     const result = await codexJson("/responses", payload, {
       stream: true,
       sourceHeaders: request.headers,
+      caller: apiKey.id,
       channel,
       promptCacheKey,
       timing,
@@ -761,7 +764,7 @@ export async function handleChatCompletions(request: Request) {
     const { payload, toolNameMaps } = timing.time(
       "normalize_payload",
       "Chat 转换为 Codex Payload",
-      () => chatCompletionsToCodex(input!, { stream: true }),
+      () => chatCompletionsToCodex(input!, { stream: true, publicApi: codexUseSiwc(selected.credential, request.headers) }),
     );
     const promptCacheKey = codexSessionKey(apiKey.id, request.headers, input, payload, "chat");
     if (stream) {
@@ -1592,7 +1595,7 @@ async function handleRawCodexProxy(
       "读取请求 Body",
       () => readJsonObject(request),
     );
-    const payload = timing.time("normalize_payload", "规范化请求 Payload", () =>
+    let payload = timing.time("normalize_payload", "规范化请求 Payload", () =>
       input.normalizePayload(rawPayload!),
     );
     const stream = input.streamFromPayload ? payload.stream !== false : false;
@@ -1601,7 +1604,10 @@ async function handleRawCodexProxy(
       selectChannel({ model, apiKey: apiKey!, connection: payload.previous_response_id ? input.socket : undefined }),
     );
     channel = selected.channel;
-    const digest = applySessionInstructions(payload, rawPayload, request.headers, apiKey.id,
+    const native = new URL(request.url).pathname.startsWith("/backend-api/codex/");
+    const publicApi = codexUseSiwc(selected.credential, request.headers, native);
+    if (publicApi) payload = { ...rawPayload };
+    const digest = publicApi ? undefined : applySessionInstructions(payload, rawPayload, request.headers, apiKey.id,
       input.socket ? "websocket" : input.upstreamPath === "/responses/compact" ? "compact" : "http");
     if (input.socket) {
       if (payload.previous_response_id && digest !== input.socket.instructionsDigest) {
@@ -1631,6 +1637,8 @@ async function handleRawCodexProxy(
     const result = await codexJson(input.upstreamPath, payload, {
       stream: false,
       sourceHeaders: request.headers,
+      caller: apiKey.id,
+      native,
       channel,
       promptCacheKey,
       timing,
@@ -1725,6 +1733,8 @@ async function forwardCodexStream(input: {
     await codexFetch(input.upstreamPath, input.payload, {
       stream: true,
       sourceHeaders: input.request.headers,
+      caller: input.apiKey.id,
+      native: new URL(input.request.url).pathname.startsWith("/backend-api/codex/"),
       channel: input.channel,
       promptCacheKey: input.promptCacheKey,
       socket: input.socket,

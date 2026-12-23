@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { serverConfig } from "@/src/server/config/env";
+import { getMainDb } from "@/src/server/db/sqlite";
 import { HttpError, logServerError } from "@/src/server/http/errors";
 import { proxiedFetch } from "@/src/server/net/proxy";
 import {
@@ -22,6 +23,7 @@ import {
   takeOAuthPendingState,
 } from "@/src/server/repositories/oauthPendingStates";
 import { randomId, sha256 } from "@/src/server/services/crypto";
+import { claimCodexRefresh, completeCodexRefresh, readCodexRefresh, releaseCodexRefresh } from "@/src/server/repositories/codexRefreshJournal";
 import {
   getEffectiveCodexUserAgent,
   getGlobalProxySetting,
@@ -31,6 +33,7 @@ import { getProxyPoolCredentialProxy } from "@/src/server/services/proxyPool";
 import type {
   CodexCredentialRecord,
   CodexCredentialWithTokens,
+  CodexSiwcTokens,
   CodexTokenBundle,
   CodexUpstreamTransport,
   CredentialProxyConfig,
@@ -41,14 +44,11 @@ const AUTH_URL = "https://auth.openai.com/oauth/authorize";
 const TOKEN_URL = "https://auth.openai.com/oauth/token";
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OAUTH_SCOPE = "openid email profile offline_access";
-
-interface PendingOAuthState {
-  codeVerifier: string;
-  codeChallenge: string;
-  redirectUri: string;
-  createdAt: number;
-  expiresAt: number;
-}
+const SIWC_AUTH_URL = "https://auth.openai.com/api/accounts/authorize";
+const SIWC_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token";
+const SIWC_RESOURCE = "https://api.openai.com/v1";
+const SIWC_DIRECT_SCOPE = "chatgpt.tokens.use.direct";
+const refreshFlights = new Map<string, Promise<Record<string, unknown>>>();
 
 const OAUTH_STATE_TTL_MS = 15 * 60 * 1000;
 const TOKEN_REFRESH_ERROR_PREFIX = "Codex token 自动刷新失败";
@@ -63,22 +63,30 @@ const TOKEN_REFRESH_METADATA_KEYS = [
   "token_refresh_auto_disabled",
 ] as const;
 const USAGE_HEALTH_RESET_METADATA_KEY = "usage_health_reset_at";
-const pendingStates = new Map<string, PendingOAuthState>();
 let legacyImportAttempted = false;
 
-export function startOAuthLoginSession() {
+export function startOAuthLoginSession(input: { mode?: "codex" | "siwc"; credentialId?: string } = {}) {
+  if (input.mode !== undefined && input.mode !== "codex" && input.mode !== "siwc") {
+    throw new HttpError(400, "invalid_oauth_mode", "OAuth mode must be codex or siwc");
+  }
+  const siwc = input.mode === "siwc";
+  const credential = siwc ? getCodexCredentialWithTokens(input.credentialId || "") : null;
+  if (siwc && (!credential?.tokens.access_token || !credential.tokens.refresh_token)) {
+    throw new HttpError(400, "siwc_target_required", "SIWC must bind to an existing Codex OAuth credential");
+  }
   const state = generateRandomState();
   const { codeVerifier, codeChallenge } = generatePkce();
-  const redirectUri = serverConfig.codexRedirectUri;
+  const redirectUri = siwc ? "http://127.0.0.1:1455/auth/callback" : serverConfig.codexRedirectUri;
   const createdAt = Date.now();
-  const expiresAt = createdAt + OAUTH_STATE_TTL_MS;
-  pendingStates.set(state, {
-    codeVerifier,
-    codeChallenge,
-    redirectUri,
-    createdAt,
-    expiresAt,
-  });
+  const expiresAt = createdAt + (siwc ? 5 * 60_000 : OAUTH_STATE_TTL_MS);
+  const deviceId = credential?.tokens.siwc?.device_id || crypto.randomUUID();
+  const savedClientId = credential?.tokens.siwc?.client_id || "";
+  const epoch = crypto.randomUUID();
+  const context = siwc && credential ? {
+    mode: "siwc", credentialId: credential.id, accountId: credential.accountId,
+    createdAt: credential.createdAt, epoch, deviceId, savedClientId,
+  } : {};
+  if (credential) updateCodexCredential(credential.id, { metadata: { ...credential.metadata, siwc_binding_epoch: epoch } });
   // Persist pending PKCE state because Next route handlers may run in a
   // different worker/module instance between URL generation and callback paste.
   saveOAuthPendingState({
@@ -89,12 +97,19 @@ export function startOAuthLoginSession() {
     redirectUri,
     createdAt: new Date(createdAt).toISOString(),
     expiresAt: new Date(expiresAt).toISOString(),
+    context,
   });
-  prunePendingStates();
+  const params = new URLSearchParams({
+    client_id: savedClientId || "dynamic_agent_client", response_type: "code", redirect_uri: redirectUri,
+    resource: SIWC_RESOURCE, scope: `openid profile email offline_access resource.invoke ${SIWC_DIRECT_SCOPE}`,
+    state, code_challenge: codeChallenge, code_challenge_method: "S256", nonce: crypto.randomBytes(32).toString("base64url"),
+    ext_agent_host_id: `urn:uuid:${deviceId.toLowerCase()}`,
+  });
+  if (!savedClientId) params.set("agent_name_hint", "CLIProxyAPI");
   return {
     state,
     redirectUri,
-    authUrl: createAuthUrl({ state, codeChallenge, redirectUri }),
+    authUrl: siwc ? `${SIWC_AUTH_URL}?${params}` : createAuthUrl({ state, codeChallenge, redirectUri }),
   };
 }
 
@@ -121,10 +136,13 @@ function createAuthUrl(input: {
 }
 
 export async function finishOAuthCallback(searchParams: URLSearchParams) {
+  for (const key of ["state", "code", "client_id", "error"]) {
+    if (searchParams.getAll(key).length > 1) throw new HttpError(400, "invalid_oauth_callback", "Duplicate OAuth callback parameters");
+  }
   const error =
     searchParams.get("error") || searchParams.get("error_description");
   if (error) {
-    throw new HttpError(400, "codex_oauth_error", error);
+    throw new HttpError(400, "codex_oauth_error", "OAuth authorization was denied or failed");
   }
 
   const code = searchParams.get("code");
@@ -143,6 +161,9 @@ export async function finishOAuthCallback(searchParams: URLSearchParams) {
       "expired_oauth_state",
       "Unknown or expired OAuth state. Start OAuth again.",
     );
+  }
+  if (pending.context?.mode === "siwc") {
+    return finishSiwcCallback(code, searchParams.get("client_id") || "", pending);
   }
   return exchangeCodeForTokens({
     code,
@@ -190,7 +211,7 @@ export function parseOAuthCallbackInput(input: unknown) {
   if (parsed.hash) {
     const fragment = parsed.hash.replace(/^#/, "");
     const fragmentParams = new URLSearchParams(fragment);
-    for (const key of ["code", "state", "error", "error_description"]) {
+    for (const key of ["code", "state", "client_id", "error", "error_description"]) {
       if (!params.get(key) && fragmentParams.get(key)) {
         params.set(key, fragmentParams.get(key) || "");
       }
@@ -239,6 +260,7 @@ export function patchCodexCredentialRouting(
     priority?: number;
     weight?: number;
     fastEnabled?: boolean;
+    useSiwc?: boolean;
     upstreamTransport?: CodexUpstreamTransport;
     userAgent?: string | null;
     useGlobalProxy?: boolean;
@@ -253,6 +275,9 @@ export function patchCodexCredentialRouting(
       "codex_credential_not_found",
       "Codex credential not found",
     );
+  }
+  if (input.useSiwc === true && !existing.tokens.siwc?.access_token) {
+    throw new HttpError(400, "siwc_credentials_missing", "Bind SIWC before enabling it");
   }
   const fastEnabled =
     input.fastEnabled !== undefined ? Boolean(input.fastEnabled) : undefined;
@@ -284,6 +309,7 @@ export function patchCodexCredentialRouting(
       ? { weight: Math.max(1, normalizeInteger(input.weight, 1)) }
       : {}),
     ...(fastEnabled !== undefined ? { fastEnabled } : {}),
+    ...(input.useSiwc !== undefined ? { metadata: { ...existing.metadata, use_siwc: Boolean(input.useSiwc) } } : {}),
     ...(upstreamTransport !== undefined ? { upstreamTransport } : {}),
     ...userAgentPatch,
     ...(input.useGlobalProxy !== undefined
@@ -364,7 +390,7 @@ export async function resetCodexCredentialHealth(id: string) {
 }
 
 export async function refreshCodexCredentialForScheduler(id: string) {
-  return refreshCodexCredentialWithTokens(id);
+  return refreshCodexCredentialWithTokens(id, true);
 }
 
 export async function exportCodexCredentials() {
@@ -414,6 +440,7 @@ export function importCodexCredentialFromJson(
     id_token: stringValue(parsed.id_token),
     expired: stringValue(parsed.expired || parsed.expire),
     last_refresh: stringValue(parsed.last_refresh),
+    siwc: importedSiwcTokens(parsed),
   };
   if (!tokens.refresh_token && !tokens.access_token) {
     throw new HttpError(
@@ -485,6 +512,9 @@ export function importCodexCredentialFromJson(
       : {}),
     metadata: {
       ...(metadata || {}),
+      siwc: undefined,
+      ...(tokens.siwc ? { use_siwc: booleanValue(parsed.use_siwc ?? metadata?.use_siwc) ?? false,
+        siwc_connected: true, siwc_expires_at: tokens.siwc.expires_at } : {}),
       imported_from: "web_upload",
       import_format: sourceFormat,
       import_filename: options.filename,
@@ -509,7 +539,7 @@ export function importCodexCredentialFromJson(
   return publicCredential(saved);
 }
 
-async function refreshCodexCredentialWithTokens(id: string) {
+async function refreshCodexCredentialWithTokens(id: string, scheduled = false) {
   const credential = getCodexCredentialWithTokens(id);
   if (!credential) {
     throw new HttpError(
@@ -518,40 +548,127 @@ async function refreshCodexCredentialWithTokens(id: string) {
       "Codex credential not found",
     );
   }
-  if (!credential.tokens.refresh_token) {
+  if (!credential.tokens.refresh_token && !credential.tokens.siwc?.refresh_token) {
     throw new HttpError(
       400,
       "missing_refresh_token",
       "Saved Codex credential does not contain a refresh token",
     );
   }
-  const body = new URLSearchParams({
-    client_id: CLIENT_ID,
-    grant_type: "refresh_token",
-    refresh_token: credential.tokens.refresh_token,
-    scope: "openid profile email",
+  let failure: unknown;
+  // Partitions rotate independently: persist one success even if the other fails.
+  for (const siwc of [false, true]) {
+    const current = getCodexCredentialWithTokens(id);
+    if (!current) throw new HttpError(404, "codex_credential_not_found", "Codex credential not found");
+    const refreshToken = siwc ? current.tokens.siwc?.refresh_token : current.tokens.refresh_token;
+    if (!refreshToken) continue;
+    const due = siwc ? codexSiwcRefreshDueAt(current) : codexOuterRefreshDueAt(current);
+    if (scheduled && (!Number.isFinite(due) || due > Date.now())) continue;
+    try {
+      await refreshCodexPartition(current, siwc);
+    } catch (error) {
+      failure ||= error;
+    }
+  }
+  if (failure) {
+    logServerError(failure, { operation: "codex.refresh_token", metadata: codexCredentialLogMetadata(credential) });
+    throw failure;
+  }
+  return clearCodexTokenRefreshState(getCodexCredentialWithTokens(id)!);
+}
+
+export function codexOuterRefreshDueAt(credential: CodexCredentialWithTokens) {
+  const last = Date.parse(credential.tokens.last_refresh);
+  return Math.max(Date.parse(credential.tokens.expired) - 4 * 86_400_000, Number.isFinite(last) ? last + 3_600_000 : 0);
+}
+
+export function codexSiwcRefreshDueAt(credential: CodexCredentialWithTokens) {
+  const siwc = credential.tokens.siwc;
+  if (!siwc?.refresh_token) return NaN;
+  const rawWindow = siwc.earliest_refresh_at;
+  const numeric = typeof rawWindow === "number" || (typeof rawWindow === "string" && /^\d+(?:\.\d+)?$/.test(rawWindow));
+  const window = numeric ? Number(rawWindow) * 1000 : Date.parse(String(rawWindow || ""));
+  const expiry = Date.parse(siwc.expires_at || siwc.expired);
+  return Math.max(Number.isFinite(expiry) ? expiry - 300_000 : 0, Number.isFinite(window) ? window : 0);
+}
+
+async function refreshCodexPartition(credential: CodexCredentialWithTokens, siwc: boolean) {
+  const section = credential.tokens.siwc;
+  const clientId = siwc ? section?.client_id || "" : CLIENT_ID;
+  const refreshToken = siwc ? section?.refresh_token || "" : credential.tokens.refresh_token;
+  if (!clientId || clientId === "dynamic_agent_client") throw new HttpError(400, "siwc_registration_missing", "Reconnect SIWC to obtain an issued client ID");
+  if (siwc && section?.earliest_refresh_at) {
+    const earliest = typeof section.earliest_refresh_at === "number" || /^\d+(?:\.\d+)?$/.test(section.earliest_refresh_at)
+      ? Number(section.earliest_refresh_at) * 1000 : Date.parse(section.earliest_refresh_at);
+    if (earliest > Date.now()) throw new HttpError(409, "siwc_refresh_deferred", "SIWC renewal is deferred until the provider's refresh window");
+  }
+  const body = new URLSearchParams({ client_id: clientId, grant_type: "refresh_token", refresh_token: refreshToken,
+    ...(siwc ? { resource: SIWC_RESOURCE } : { scope: "openid profile email" }) });
+  const key = sha256(JSON.stringify([siwc ? "siwc" : "codex", clientId, refreshToken]));
+  let flight = refreshFlights.get(key);
+  if (!flight) {
+    flight = rotateCodexGrant(key, () => tokenRequest(body, credential.proxy, credential.proxyPoolId,
+      credential.useGlobalProxy, getEffectiveCodexUserAgent(credential), siwc));
+    refreshFlights.set(key, flight);
+    void flight.then(() => refreshFlights.delete(key), () => refreshFlights.delete(key));
+  }
+  const response = await flight;
+  withCodexCredentialWrite(() => {
+    for (const holder of listCodexCredentialsWithTokens()) {
+      if (siwc) {
+        if (holder.tokens.siwc?.refresh_token !== refreshToken || holder.tokens.siwc.client_id !== clientId) continue;
+        saveSiwcResponse(holder, response, clientId, holder.tokens.siwc.device_id);
+      } else if (holder.tokens.refresh_token === refreshToken) {
+        saveTokenResponse(response, holder);
+      }
+    }
   });
+}
+
+function withCodexCredentialWrite<T>(write: () => T): T {
+  const db = getMainDb();
+  db.exec("BEGIN IMMEDIATE");
   try {
-    const tokenResponse = await tokenRequest(
-      body,
-      credential.proxy,
-      credential.proxyPoolId,
-      credential.useGlobalProxy,
-      getEffectiveCodexUserAgent(credential),
-    );
-    return clearCodexTokenRefreshState(
-      await saveTokenResponse(tokenResponse, credential),
-    );
+    const result = write();
+    db.exec("COMMIT");
+    return result;
   } catch (error) {
-    logServerError(error, {
-      operation: "codex.refresh_token",
-      metadata: codexCredentialLogMetadata(credential),
-    });
+    db.exec("ROLLBACK");
     throw error;
   }
 }
 
-export async function ensureFreshCredential(id: string) {
+async function rotateCodexGrant(key: string, request: () => Promise<Record<string, unknown>>) {
+  if (!claimCodexRefresh(key)) {
+    const receipt = readCodexRefresh<Record<string, unknown>>(key);
+    if (receipt?.error === "codex_refresh_rejected") throw new HttpError(401, "codex_refresh_rejected", "OAuth refresh grant was rejected; sign in again");
+    const expires = Number(receipt?.received_at_ms) + Number(receipt?.expires_in) * 1000;
+    if (receipt && expires > Date.now()) return receipt;
+    throw new HttpError(409, "codex_refresh_outcome_unknown", "Refresh outcome is unknown or its receipt expired. Import fresh tokens or sign in again; the old grant will not be replayed.");
+  }
+  try {
+    const response = await request();
+    completeCodexRefresh(key, response);
+    return response;
+  } catch (error) {
+    if (error instanceof HttpError && error.code === "codex_refresh_rejected") {
+      completeCodexRefresh(key, { error: "codex_refresh_rejected" });
+      throw error;
+    }
+    let cause = error;
+    for (let depth = 0; cause && typeof cause === "object" && depth < 6; depth++) {
+      const detail = cause as { code?: string; cause?: unknown };
+      if (["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(detail.code || "")) {
+        releaseCodexRefresh(key);
+        throw new HttpError(502, "codex_refresh_presend_failed", "OAuth refresh failed before connecting to the provider; retry is safe");
+      }
+      cause = detail.cause;
+    }
+    throw new HttpError(409, "codex_refresh_outcome_unknown", "OAuth refresh outcome is unknown. Import fresh tokens or sign in again; the old grant will not be replayed.");
+  }
+}
+
+export async function ensureFreshCredential(id: string, options: { useSiwc?: boolean } = {}) {
   if (!id) {
     throw new HttpError(
       503,
@@ -559,13 +676,22 @@ export async function ensureFreshCredential(id: string) {
       "Selected channel has no bound Codex credential",
     );
   }
-  const credential = getCodexCredentialWithTokens(id);
+  let credential = getCodexCredentialWithTokens(id);
   if (!credential) {
     throw new HttpError(
       503,
       "codex_credential_not_found",
       "Selected channel credential was not found",
     );
+  }
+  if (options.useSiwc ?? credential.metadata.use_siwc === true) {
+    if (!credential.tokens.siwc?.access_token) throw new HttpError(401, "siwc_credentials_missing", "Reconnect Sign in with ChatGPT");
+    if (codexSiwcRefreshDueAt(credential) <= Date.now()) {
+      await refreshCodexPartition(credential, true);
+      credential = getCodexCredentialWithTokens(id)!;
+    }
+    if (Date.parse(credential.tokens.siwc!.expired) <= Date.now()) throw new HttpError(503, "siwc_token_expired", "SIWC token is expired and waiting for renewal");
+    return credential;
   }
   const expiresAt = Date.parse(
     credential.expiresAt || credential.tokens.expired || "",
@@ -619,9 +745,10 @@ async function tokenRequest(
   proxyPoolId: string | null,
   useGlobalProxyFallback: boolean,
   userAgent = getEffectiveCodexUserAgent(),
+  siwc = false,
 ) {
   const response = await proxiedFetch(
-    TOKEN_URL,
+    siwc ? SIWC_TOKEN_URL : TOKEN_URL,
     {
       method: "POST",
       headers: {
@@ -630,32 +757,44 @@ async function tokenRequest(
         "User-Agent": userAgent,
       },
       body,
-      signal: AbortSignal.timeout(serverConfig.requestTimeoutMs),
+      signal: AbortSignal.timeout(Math.min(serverConfig.requestTimeoutMs, 30_000)),
     },
     resolveCredentialProxy({
       proxy,
       proxyPoolId,
       useGlobalProxy: useGlobalProxyFallback,
     }),
+    { retry: false },
   );
   const text = await response.text();
-  const parsed = parseMaybeJson<Record<string, unknown>>(text) || { raw: text };
+  const parsed = objectValue(parseMaybeJson<unknown>(text));
   if (!response.ok) {
+    const detail = objectValue(parsed?.error);
+    const code = stringValue(detail?.code || detail?.type || parsed?.error);
+    const rejected = body.get("grant_type") === "refresh_token" &&
+      ["invalid_grant", "invalid_client", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"].includes(code);
     throw new HttpError(
       response.status,
-      "codex_token_request_failed",
+      rejected ? "codex_refresh_rejected" : "codex_token_request_failed",
       `Token request failed with HTTP ${response.status}`,
-      {
-        upstreamStatus: response.status,
-        upstreamStatusText: response.statusText,
-        upstreamBody: parsed,
-      },
     );
   }
-  return parsed;
+  const expiresIn = Number(parsed?.expires_in);
+  const refresh = body.get("grant_type") === "refresh_token";
+  if (!parsed || !stringValue(parsed.access_token).trim() ||
+    ((refresh || siwc) && !stringValue(parsed.refresh_token).trim()) ||
+    !Number.isInteger(expiresIn) || expiresIn <= 0 || expiresIn > 9_000_000_000 ||
+    (!siwc && typeof parsed.expires_in !== "number") ||
+    (parsed.id_token !== undefined && typeof parsed.id_token !== "string") ||
+    (siwc && !refresh && !stringValue(parsed.id_token).trim()) ||
+    (siwc && (!refresh || Object.hasOwn(parsed, "scope")) &&
+      !stringValue(parsed.scope).split(/\s+/).includes(SIWC_DIRECT_SCOPE))) {
+    throw new HttpError(502, "codex_token_response_invalid", "OAuth token response is invalid");
+  }
+  return { ...parsed, expires_in: expiresIn, received_at_ms: Date.now() };
 }
 
-async function saveTokenResponse(
+function saveTokenResponse(
   tokenResponse: Record<string, unknown>,
   previous: CodexCredentialWithTokens | null,
 ) {
@@ -663,7 +802,7 @@ async function saveTokenResponse(
     stringValue(tokenResponse.id_token) || previous?.tokens.id_token || "",
   );
   const codexAuth = objectValue(claims?.["https://api.openai.com/auth"]);
-  const now = new Date();
+  const now = new Date(Number(tokenResponse.received_at_ms) || Date.now());
   const expiresIn = numberValue(tokenResponse.expires_in) || 3600;
   const tokens: CodexTokenBundle = {
     access_token:
@@ -678,6 +817,7 @@ async function saveTokenResponse(
       stringValue(tokenResponse.id_token) || previous?.tokens.id_token || "",
     expired: new Date(now.getTime() + expiresIn * 1000).toISOString(),
     last_refresh: now.toISOString(),
+    ...(previous?.tokens.siwc ? { siwc: previous.tokens.siwc } : {}),
   };
   const email = stringValue(claims?.email) || previous?.email || "";
   const accountId =
@@ -697,6 +837,62 @@ async function saveTokenResponse(
     throw new Error("Failed to save Codex credential");
   }
   return saved;
+}
+
+async function finishSiwcCallback(code: string, callbackClientId: string, pending: NonNullable<ReturnType<typeof takeOAuthPendingState>>) {
+  const context = pending.context!;
+  const savedClientId = stringValue(context.savedClientId);
+  const clientId = savedClientId || callbackClientId.trim();
+  if (!clientId || clientId === "dynamic_agent_client" || (savedClientId && callbackClientId && callbackClientId !== savedClientId)) {
+    throw new HttpError(400, "siwc_invalid_client_id", "SIWC callback requires the issued client ID from this registration");
+  }
+  const target = () => {
+    const current = getCodexCredentialWithTokens(stringValue(context.credentialId));
+    if (!current || current.createdAt !== context.createdAt || current.accountId !== context.accountId ||
+      current.metadata.siwc_binding_epoch !== context.epoch) {
+      throw new HttpError(409, "siwc_target_changed", "SIWC binding target changed; start again");
+    }
+    return current;
+  };
+  const credential = target();
+  const response = await tokenRequest(new URLSearchParams({ grant_type: "authorization_code", client_id: clientId,
+    code, code_verifier: pending.codeVerifier, redirect_uri: pending.redirectUri, resource: SIWC_RESOURCE }),
+  credential.proxy, credential.proxyPoolId, credential.useGlobalProxy, getEffectiveCodexUserAgent(credential), true);
+  const saved = withCodexCredentialWrite(() => saveSiwcResponse(target(), response, clientId, stringValue(context.deviceId), true));
+  return publicCredential(saved);
+}
+
+function saveSiwcResponse(credential: CodexCredentialWithTokens, response: Record<string, unknown>, clientId: string, deviceId: string, activate = false) {
+  const now = Number(response.received_at_ms) || Date.now();
+  const ttl = Number(response.expires_in) * 1000;
+  const previous = credential.tokens.siwc;
+  const siwc: CodexSiwcTokens = {
+    access_token: stringValue(response.access_token), refresh_token: stringValue(response.refresh_token),
+    id_token: stringValue(response.id_token) || previous?.id_token || "", client_id: clientId, device_id: deviceId,
+    scope: stringValue(response.scope) || previous?.scope || "",
+    expires_at: new Date(now + ttl).toISOString(),
+    expired: new Date(now + (ttl > 180_000 ? ttl - 180_000 : ttl)).toISOString(),
+    last_refresh: new Date(now).toISOString(),
+    ...(typeof response.earliest_refresh_at === "string" || typeof response.earliest_refresh_at === "number"
+      ? { earliest_refresh_at: response.earliest_refresh_at } : {}),
+  };
+  return upsertCodexCredential({ ...credential, tokens: { ...credential.tokens, siwc }, metadata: {
+    use_siwc: activate || credential.metadata.use_siwc === true, siwc_connected: true, siwc_expires_at: siwc.expires_at,
+  } })!;
+}
+
+function importedSiwcTokens(parsed: Record<string, unknown>): CodexSiwcTokens | undefined {
+  const raw = objectValue(parsed.siwc) || objectValue(objectValue(parsed.metadata)?.siwc);
+  if (!raw) return undefined;
+  return {
+    access_token: stringValue(raw.access_token || raw.access), refresh_token: stringValue(raw.refresh_token),
+    id_token: stringValue(raw.id_token), client_id: stringValue(raw.client_id), device_id: stringValue(raw.device_id),
+    scope: stringValue(raw.scope) || (Array.isArray(raw.scopes) ? raw.scopes.map(stringValue).join(" ") : ""),
+    expired: stringValue(raw.expired || raw.expires_at), expires_at: stringValue(raw.expires_at || raw.expired),
+    last_refresh: stringValue(raw.last_refresh),
+    ...(typeof raw.earliest_refresh_at === "string" || typeof raw.earliest_refresh_at === "number"
+      ? { earliest_refresh_at: raw.earliest_refresh_at } : {}),
+  };
 }
 
 async function importLegacyCredentialsOnce() {
@@ -727,6 +923,7 @@ async function importLegacyCredentialsOnce() {
           id_token: stringValue(parsed.id_token),
           expired: stringValue(parsed.expired || parsed.expire),
           last_refresh: stringValue(parsed.last_refresh),
+          siwc: importedSiwcTokens(parsed),
         };
         if (!tokens.refresh_token && !tokens.access_token) {
           continue;
@@ -747,7 +944,8 @@ async function importLegacyCredentialsOnce() {
           accountId: stringValue(parsed.account_id),
           planType: stringValue(parsed.plan_type),
           tokens,
-          metadata: { imported_from: filePath },
+          metadata: { imported_from: filePath, use_siwc: booleanValue(parsed.use_siwc) ?? false,
+            ...(tokens.siwc ? { siwc_connected: true, siwc_expires_at: tokens.siwc.expires_at } : {}) },
         });
         void saved;
       } catch {
@@ -771,6 +969,8 @@ function exportCodexCredentialJson(credential: CodexCredentialWithTokens) {
     id_token: credential.tokens.id_token,
     expired: credential.tokens.expired,
     last_refresh: credential.tokens.last_refresh,
+    siwc: credential.tokens.siwc,
+    use_siwc: credential.metadata.use_siwc === true,
     enabled: credential.enabled,
     disabled: !credential.enabled,
     priority: credential.priority,
@@ -917,26 +1117,8 @@ function generateRandomState() {
 }
 
 function takePendingOAuthState(state: string) {
-  prunePendingStates();
-  const memoryPending = pendingStates.get(state);
-  if (memoryPending) {
-    pendingStates.delete(state);
-    // Also consume the persisted row so a pasted callback cannot be replayed.
-    takeOAuthPendingState(state, "codex");
-    if (memoryPending.expiresAt > Date.now()) {
-      return memoryPending;
-    }
-  }
+  // The database is authoritative across workers, including callback replay.
   return takeOAuthPendingState(state, "codex");
-}
-
-function prunePendingStates() {
-  const now = Date.now();
-  for (const [state, pending] of pendingStates) {
-    if (pending.expiresAt <= now) {
-      pendingStates.delete(state);
-    }
-  }
 }
 
 function createCredentialId(input: {

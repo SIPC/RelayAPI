@@ -8,6 +8,8 @@ import { pipeline } from "node:stream/promises";
 import { constants, createZstdCompress } from "node:zlib";
 import { serverConfig } from "@/src/server/config/env";
 import { parseCodexSseFrames } from "@/src/server/codex/sse";
+import { CodexResponsesSseFramer } from "@/src/server/codex/sse";
+import { applyCodexPersistent, hasPersistentTurn, rememberPersistentToolCall } from "@/src/server/codex/persistent";
 import type { CodexSocket } from "@/src/server/codex/websocket";
 import { proxiedFetch } from "@/src/server/net/proxy";
 import {
@@ -46,6 +48,7 @@ const SENSITIVE_UPSTREAM_RESPONSE_HEADERS = new Set([
 ]);
 
 const THINKING_SUFFIX_LEVELS = new Set([
+  "disabled",
   "none",
   "auto",
   "minimal",
@@ -70,6 +73,14 @@ type CodexUpstreamPath =
 export interface ToolNameMaps {
   originalToShort: Map<string, string>;
   shortToOriginal: Map<string, string>;
+}
+
+export function isNativeCodexRequest(headers: Headers) {
+  return /codex-desktop|codex desktop|codex-rs|codex_cli_rs|codex-tui|codex_exec|codex-acp|codex_acp/i.test(headers.get("user-agent") || "");
+}
+
+export function codexUseSiwc(credential: { metadata: Record<string, unknown> }, headers: Headers, native = false) {
+  return !native && !isNativeCodexRequest(headers) && credential.metadata.use_siwc === true;
 }
 
 export function codexPromptCacheKeyForApiKey(
@@ -101,19 +112,25 @@ export async function codexFetch(
     channel: ChannelRecord;
     promptCacheKey?: string | null;
     socket?: CodexSocket;
+    caller?: string;
+    native?: boolean;
     timing?: StageTimer;
   },
 ) {
+  const native = input.native || isNativeCodexRequest(input.sourceHeaders);
+  const directImages = upstreamPath === "/images/generations" || upstreamPath === "/images/edits";
+  const refreshOptions = native || directImages ? { useSiwc: false } : {};
   const credential =
     (await input.timing?.timeAsync(
       "ensure_credential",
       "获取/刷新 Codex 凭据",
-      () => ensureFreshCredential(input.channel.credentialId),
-    )) ?? (await ensureFreshCredential(input.channel.credentialId));
-  if (!credential.tokens.access_token) {
+      () => ensureFreshCredential(input.channel.credentialId, refreshOptions),
+    )) ?? (await ensureFreshCredential(input.channel.credentialId, refreshOptions));
+  const publicApi = !directImages && codexUseSiwc(credential, input.sourceHeaders, native);
+  const accessToken = publicApi ? credential.tokens.siwc?.access_token : credential.tokens.access_token;
+  if (!accessToken) {
     throw new Error("Saved Codex credential does not contain access_token");
   }
-  const directImages = upstreamPath === "/images/generations" || upstreamPath === "/images/edits";
   const promptCacheKey = directImages ? "" : resolveCodexPromptCacheKey(
     payload,
     input.sourceHeaders.get("session_id") || input.sourceHeaders.get("session-id") || input.promptCacheKey,
@@ -134,6 +151,10 @@ export async function codexFetch(
         transport: useWebSocket ? "websocket" : "http",
         responsesLite: input.sourceHeaders.get("x-openai-internal-codex-responses-lite")?.toLowerCase() === "true",
         compact: upstreamPath === "/responses/compact",
+        native,
+        publicApi,
+        caller: input.caller,
+        sourceHeaders: input.sourceHeaders,
       });
   const upstreamPayload = input.timing
     ? input.timing.time("prepare_upstream_payload", "构造上游 Payload", preparePayload)
@@ -143,13 +164,18 @@ export async function codexFetch(
     proxyPoolId: credential.proxyPoolId,
     useGlobalProxy: credential.useGlobalProxy,
   });
-  const url = toCodexUrl(input.channel.baseUrl, upstreamPath);
-  const headers = buildCodexHeaders(credential, {
+  const baseUrl = publicApi && /^https:\/\/chatgpt\.com\/backend-api\/codex\/?$/.test(input.channel.baseUrl)
+    ? "https://api.openai.com/v1" : input.channel.baseUrl;
+  const url = toCodexUrl(baseUrl, upstreamPath);
+  const headers: Record<string, string> = publicApi ? {
+    "Content-Type": "application/json", Authorization: `Bearer ${accessToken}`,
+    Accept: input.stream ? "text/event-stream" : "application/json",
+  } : buildCodexHeaders(credential, {
     stream: input.stream,
     sourceHeaders: input.sourceHeaders,
     promptCacheKey,
   });
-  if (!directImages && upstreamPath === "/responses") {
+  if (!directImages && !publicApi && upstreamPath === "/responses") {
     const tier = stringValue(upstreamPayload.service_tier);
     headers["X-Codex-Routing-Hint"] = `model=${upstreamPayload.model}${tier ? `;tier=${tier}` : ""}`;
   }
@@ -157,7 +183,7 @@ export async function codexFetch(
     const beta = input.sourceHeaders.get("openai-beta");
     const wsHeaders: Record<string, string> = { ...headers, "OpenAI-Beta": beta?.includes("responses_websockets=") ? beta : "responses_websockets=2026-02-06" };
     delete wsHeaders["Content-Type"];
-    if (promptCacheKey) {
+    if (promptCacheKey && !publicApi) {
       wsHeaders.conversation_id = promptCacheKey;
       if (!input.sourceHeaders.has("session-id")) {
         delete wsHeaders["Session-Id"];
@@ -175,7 +201,7 @@ export async function codexFetch(
     });
     if (response.status !== 426 || upstreamPayload.previous_response_id || upstreamPayload.generate === false) {
       return {
-        response: withAccountQuotaHeaders(response, "codex", credential.id),
+        response: observePersistentResponse(withAccountQuotaHeaders(response, "codex", credential.id), upstreamPayload),
         credential,
         upstreamPayload,
         upstreamRequestHeaders: wsHeaders,
@@ -205,11 +231,25 @@ export async function codexFetch(
     ? await input.timing.timeAsync("upstream_fetch", "上游 Fetch", send)
     : await send();
   return {
-    response: withAccountQuotaHeaders(response, "codex", credential.id),
+    response: observePersistentResponse(withAccountQuotaHeaders(response, "codex", credential.id), upstreamPayload),
     credential,
     upstreamPayload,
     upstreamRequestHeaders: headers,
   };
+}
+
+// Observe completed tool IDs without buffering or rewriting the downstream stream.
+function observePersistentResponse(response: Response, payload: Record<string, unknown>) {
+  if (!hasPersistentTurn(payload) || !response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return response;
+  const decoder = new TextDecoder();
+  const framer = new CodexResponsesSseFramer();
+  const observe = (frames: ReturnType<CodexResponsesSseFramer["push"]>) => {
+    for (const frame of frames) if (frame.event?.type === "response.completed") rememberPersistentToolCall(payload, frame.event);
+  };
+  return new Response(response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) { observe(framer.push(decoder.decode(chunk, { stream: true }))); controller.enqueue(chunk); },
+    flush() { observe(framer.push(decoder.decode())); observe(framer.flush()); },
+  })), { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 // Keep large strings out of the envelope: a single non-Latin-1 character would
@@ -275,6 +315,8 @@ export async function codexJson(
     sourceHeaders: Headers;
     channel: ChannelRecord;
     promptCacheKey?: string | null;
+    caller?: string;
+    native?: boolean;
     timing?: StageTimer;
   },
 ) {
@@ -286,13 +328,15 @@ export async function codexJson(
       "读取上游响应 Body",
       () => response.text(),
     )) ?? (await response.text());
+  const json = parseMaybeJson<unknown>(text);
+  if (response.ok && json) rememberPersistentToolCall(upstreamPayload, json);
   return {
     response,
     credential,
     upstreamPayload,
     upstreamRequestHeaders,
     text,
-    json: parseMaybeJson<unknown>(text),
+    json,
   };
 }
 
@@ -370,12 +414,19 @@ export function prepareCodexPayloadForUpstream(
     transport?: "http" | "websocket";
     responsesLite?: boolean;
     compact?: boolean;
+    native?: boolean;
+    publicApi?: boolean;
+    caller?: string;
+    sourceHeaders?: Headers;
+    now?: number;
+    countOnly?: boolean;
   } = {},
 ): Record<string, unknown> {
   if (!isRecord(payload)) {
     return {};
   }
   const upstreamPayload = { ...payload };
+  if (options.publicApi) return upstreamPayload;
   const promptCacheKey = resolveCodexPromptCacheKey(
     upstreamPayload,
     options.promptCacheKey,
@@ -390,6 +441,11 @@ export function prepareCodexPayloadForUpstream(
   if (typeof upstreamPayload.model === "string") {
     upstreamPayload.model = upstreamPayload.model.trim().replace(/^openai\//i, "");
   }
+  // Resolve SDK settings before suffixes, previous-response cleanup or effort normalization.
+  applyCodexPersistent(upstreamPayload, {
+    caller: options.caller, headers: options.sourceHeaders, native: options.native,
+    compact: options.compact, transport: options.transport, now: options.now, countOnly: options.countOnly,
+  });
   applyModelThinkingSuffix(upstreamPayload);
   const metadata = recordValue(upstreamPayload.client_metadata);
   const lite = options.responsesLite || String(metadata?.ws_request_header_x_openai_internal_codex_responses_lite).toLowerCase() === "true";
@@ -589,7 +645,7 @@ export function normalizeRawCodexCompactPayload(inputPayload: unknown) {
 
 export function chatCompletionsToCodex(
   inputPayload: unknown,
-  input: { stream: boolean; defaultModel?: string } = { stream: false },
+  input: { stream: boolean; defaultModel?: string; publicApi?: boolean } = { stream: false },
 ) {
   const payload = cloneJsonObject(inputPayload);
   const toolNameMaps = buildToolNameMaps(payload.tools);
@@ -691,8 +747,22 @@ export function chatCompletionsToCodex(
     out.text = payload.text;
   }
 
+  if (input.publicApi) {
+    // The message/tool translation is shared; subscription-specific defaults and
+    // cleanup must not discard public OpenAI parameters before transport selection.
+    delete out.instructions;
+    delete out.store;
+    delete out.include;
+    if (!payload.reasoning_effort && !payload.reasoning) delete out.reasoning;
+    else if (isRecord(payload.reasoning) && !payload.reasoning_effort) out.reasoning = cloneJsonObject(payload.reasoning);
+    for (const key of ["store", "temperature", "top_p", "user", "metadata", "service_tier", "safety_identifier", "prompt_cache_retention", "prompt_cache_options"]) {
+      if (payload[key] !== undefined) out[key] = payload[key];
+    }
+    const max = payload.max_completion_tokens ?? payload.max_tokens;
+    if (max !== undefined) out.max_output_tokens = max;
+  }
   stripUndefinedDeep(out);
-  stripUnsupportedCodexFields(out, { allowStore: true });
+  if (!input.publicApi) stripUnsupportedCodexFields(out, { allowStore: true });
   return { payload: out, toolNameMaps };
 }
 
@@ -1292,6 +1362,7 @@ function normalizeReasoningForCodex(payload: Record<string, unknown>) {
   }
 
   const reasoning = payload.reasoning;
+  if (isRecord(reasoning.experimental) && Object.hasOwn(reasoning.experimental, "persistent")) return;
   const effort = normalizeReasoningEffort(reasoning.effort);
   const enabledEffort = reasoningEnabledToEffort(reasoning.enabled);
   const normalizedEffort = effort || enabledEffort;

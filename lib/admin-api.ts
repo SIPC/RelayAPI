@@ -383,6 +383,7 @@ export function updateCredentialRouting(
     priority?: number;
     weight?: number;
     fastEnabled?: boolean;
+    useSiwc?: boolean;
     upstreamTransport?: CodexUpstreamTransport;
     userAgent?: string | null;
     useGlobalProxy?: boolean;
@@ -608,10 +609,10 @@ export function getCredentialQuota(
   );
 }
 
-export function startCodexOAuth() {
+export function startCodexOAuth(input: { mode?: "codex" | "siwc"; credentialId?: string } = {}) {
   return adminRequest<OAuthStartResponse>(
     "/api/admin/codex/credentials/oauth/start",
-    { method: "POST" },
+    { method: "POST", body: input },
   );
 }
 

@@ -10,7 +10,9 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   try {
     requireWebRequest(request);
-    return Response.json(startOAuthLoginSession());
+    const body = await request.text();
+    const input = body ? JSON.parse(body) : {};
+    return Response.json(startOAuthLoginSession(input));
   } catch (error) {
     return errorToResponse(error, {
       operation: "codex.oauth.start",

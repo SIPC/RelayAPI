@@ -119,12 +119,26 @@ export interface ProxyPoolRecordWithSecret extends Omit<
 
 export type CodexUpstreamTransport = "http" | "websocket";
 
+export interface CodexSiwcTokens {
+  access_token: string;
+  refresh_token: string;
+  id_token: string;
+  client_id: string;
+  device_id: string;
+  scope: string;
+  expired: string;
+  expires_at: string;
+  last_refresh: string;
+  earliest_refresh_at?: string | number;
+}
+
 export interface CodexTokenBundle {
   access_token: string;
   refresh_token: string;
   id_token: string;
   expired: string;
   last_refresh: string;
+  siwc?: CodexSiwcTokens;
 }
 
 export interface CodexCredentialRecord {

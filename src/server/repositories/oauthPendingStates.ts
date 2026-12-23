@@ -10,6 +10,7 @@ type OAuthPendingStateRow = {
   redirect_uri: string;
   created_at: string;
   expires_at: string;
+  context_json: string;
 };
 
 export interface OAuthPendingStateRecord {
@@ -20,6 +21,7 @@ export interface OAuthPendingStateRecord {
   redirectUri: string;
   createdAt: string;
   expiresAt: string;
+  context?: Record<string, unknown>;
 }
 
 export function saveOAuthPendingState(input: OAuthPendingStateRecord) {
@@ -28,15 +30,16 @@ export function saveOAuthPendingState(input: OAuthPendingStateRecord) {
     .prepare(
       `INSERT INTO oauth_pending_states (
         state, provider, code_verifier, code_challenge, redirect_uri,
-        created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        created_at, expires_at, context_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(state) DO UPDATE SET
         provider = excluded.provider,
         code_verifier = excluded.code_verifier,
         code_challenge = excluded.code_challenge,
         redirect_uri = excluded.redirect_uri,
         created_at = excluded.created_at,
-        expires_at = excluded.expires_at`,
+        expires_at = excluded.expires_at,
+        context_json = excluded.context_json`,
     )
     .run(
       input.state,
@@ -46,6 +49,7 @@ export function saveOAuthPendingState(input: OAuthPendingStateRecord) {
       input.redirectUri,
       input.createdAt,
       input.expiresAt,
+      JSON.stringify(input.context || {}),
     );
 }
 
@@ -84,5 +88,6 @@ function toOAuthPendingStateRecord(
     redirectUri: row.redirect_uri,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
+    context: JSON.parse(row.context_json),
   };
 }

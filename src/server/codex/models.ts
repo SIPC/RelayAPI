@@ -7,6 +7,7 @@ import {
   claudeModelAllowlistCandidates,
 } from "@/src/server/claude/modelSuffix";
 import { serverConfig } from "@/src/server/config/env";
+import { codexPersistentCatalog } from "@/src/server/codex/persistentCatalog";
 import {
   CODEX_IMAGE_MODELS,
   CODEX_IMAGE_MODEL_IDS,
@@ -43,6 +44,7 @@ const FALLBACK_MODEL_BY_ID = new Map(
     model("gpt-5.4", "GPT 5.4", 1772668800),
     model("gpt-5.4-mini", "GPT 5.4 Mini", 1773705600),
     model("gpt-5.5", "GPT 5.5", 1776902400),
+    model("gpt-6.3-astra", "GPT 6.3 Astra", CREATED_2024_01_01),
     model("codex-auto-review", "Codex Auto Review", 1776902400),
     ...CODEX_IMAGE_MODELS.map(({ id, displayName, created }) =>
       model(id, displayName, created),
@@ -93,6 +95,7 @@ const FALLBACK_PLAN_MODEL_IDS: Record<string, string[]> = {
     ...CODEX_IMAGE_MODEL_IDS,
   ],
   team: [
+    "gpt-6.3-astra",
     "gpt-5.2",
     "gpt-5.3-codex",
     "gpt-5.4",
@@ -102,6 +105,7 @@ const FALLBACK_PLAN_MODEL_IDS: Record<string, string[]> = {
     ...CODEX_IMAGE_MODEL_IDS,
   ],
   plus: [
+    "gpt-6.3-astra",
     "gpt-5.2",
     "gpt-5.3-codex",
     "gpt-5.3-codex-spark",
@@ -112,6 +116,7 @@ const FALLBACK_PLAN_MODEL_IDS: Record<string, string[]> = {
     ...CODEX_IMAGE_MODEL_IDS,
   ],
   pro: [
+    "gpt-6.3-astra",
     "gpt-5.2",
     "gpt-5.3-codex",
     "gpt-5.3-codex-spark",
@@ -345,6 +350,9 @@ function normalizeModelEntry(entry: Record<string, unknown>): ModelEntry {
     id,
     object: String(entry?.object || "model"),
     owned_by: entry?.owned_by || entry?.ownedBy || "openai",
+    ...(Object.hasOwn(codexPersistentCatalog, id) ? {
+      thinking: { ...(entry.thinking && typeof entry.thinking === "object" ? entry.thinking : {}), modes: ["persistent"] },
+    } : {}),
   };
 }
 
@@ -372,7 +380,8 @@ function model(id: string, displayName: string, created: number): ModelEntry {
     supported_parameters: ["tools"],
     ...(isCodexImageModel(id)
       ? {}
-      : { thinking: { levels: ["low", "medium", "high", "xhigh"] } }),
+      : { thinking: { levels: ["low", "medium", "high", "xhigh"],
+        ...(Object.hasOwn(codexPersistentCatalog, id) ? { modes: ["persistent"] } : {}) } }),
   };
 }
 

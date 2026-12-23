@@ -36,7 +36,7 @@ export class CodexSocket {
     if (this.stopped) throw new HttpError(499, "closed", "Client disconnected");
     const { payload, proxy, headers } = input;
     const scope = createHash("sha256").update(JSON.stringify([input.httpUrl, input.channelId, input.credentialId, payload.model,
-      payload.prompt_cache_key, payload.service_tier, headers.Authorization, proxy])).digest("hex");
+      String(payload.prompt_cache_key || ""), payload.service_tier, headers.Authorization, proxy])).digest("hex");
     if (this.scope !== scope || this.ws?.readyState !== WebSocket.OPEN) {
       this.ws?.terminate();
       this.ws = undefined;
