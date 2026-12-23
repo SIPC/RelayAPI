@@ -22,12 +22,12 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 const { appendRequestLog } = await import("../src/server/repositories/logs.ts");
 const { getUsageRanking } = await import("../src/server/services/usageRanking.ts");
 
-function log({ at, key, model = "claude-opus", credential = "cred-1", prompt = 0, cached = 0, cacheWrite, output = 0, status = 200, requestType = "messages" }) {
+function log({ at, key, model = "claude-opus", credential = "cred-1", prompt = 0, cached = 0, cacheWrite, cacheWrite1h, output = 0, status = 200, requestType = "messages" }) {
   appendRequestLog({
     startedAt: at, completedAt: at, method: "POST", path: "/v1/messages", requestType, stream: true,
     model, statusCode: status, latencyMs: 100, apiKeyId: key, apiKeyPrefix: key + "-p", apiKeyName: key.toUpperCase(),
     channelId: "ch", channelName: "Ch", credentialId: credential, credentialEmail: credential + "@example.com",
-    usage: { promptTokens: prompt, completionTokens: output, totalTokens: prompt + output, cachedTokens: cached, cacheWriteTokens: cacheWrite },
+    usage: { promptTokens: prompt, completionTokens: output, totalTokens: prompt + output, cachedTokens: cached, cacheWriteTokens: cacheWrite, cacheWrite1hTokens: cacheWrite1h },
   });
 }
 
@@ -108,6 +108,24 @@ test("price each request before grouping by local hour, key, credential and mode
     ["openai/gpt-6.3-astra", "1.2928", false], ["gpt-6-luna(xhigh)", "1.0000", false],
     ["claude-opus-5-5", "0.3940", false], ["gpt-6-luna", "0.2000", false]]);
   assert.deepEqual(week.byApiKey.map(r => r.costUsd.toFixed(4)), ["1.6868", "1.2000"]);
+});
+
+test("Claude prices 5m and 1h cache writes, skips the 272k tier and keeps Haiku 5.5's 100k tier", async () => {
+  const at = "2026-09-15T08:00:00.000Z";
+  // $0.4 input + $0.02 read + 150k 5m writes $0.75 + 50k 1h writes $0.4 + $0.2 output.
+  log({ at, key: "c", model: "anthropic/claude-opus-5-6-20261101", prompt: 400000, cached: 100000,
+    cacheWrite: 200000, cacheWrite1h: 50000, output: 10000 });
+  // 100,000 is the low tier ($0.0105), 100,001 the high one ($0.0525005).
+  log({ at, key: "c", model: "claude-haiku-5-5", prompt: 100000, cacheWrite: 0, cacheWrite1h: 0, output: 1000 });
+  log({ at, key: "c", model: "claude-haiku-5-5", prompt: 100001, cacheWrite: 0, cacheWrite1h: 0, output: 1000 });
+  // Logged without the TTL split: the 5m rate, flagged.
+  log({ at, key: "c", model: "claude-sonnet-5-5", prompt: 1000, cacheWrite: 1000 });
+  log({ at, key: "c", model: "claude-sonnet-9", prompt: 1000, cacheWrite: 0, cacheWrite1h: 0 });
+  const report = await getUsageRanking({ date: "2026-09-15", timeZone: "UTC" }, now);
+  assert.deepEqual(report.byModel.map(r => [r.key, r.costUsd.toFixed(4), r.missingPrice, r.cacheTtlUnknown]), [
+    ["anthropic/claude-opus-5-6-20261101", "1.7700", false, false], ["claude-haiku-5-5", "0.0630", false, false],
+    ["claude-sonnet-5-5", "0.0025", false, true], ["claude-sonnet-9", "0.0000", true, false]]);
+  assert.equal(report.totals.cacheTtlUnknown, true);
 });
 
 test("seven days end on the chosen date and include its first local day", async () => {

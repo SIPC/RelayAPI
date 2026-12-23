@@ -78,7 +78,7 @@ export function UsageRankingCard({ timeZone, today }: { timeZone: string; today:
         <CardDescription>
           {rangeLabel} · {timeZone} · {metric === "weighted"
             ? "加权比例：新输入 1，缓存读 0.1，缓存写 1.25，输出 5。"
-            : "按模型标准 API 单价估算美元费用，含长上下文费率。缓存写入按短时费率估算。"}
+            : "按模型标准 API 单价估算美元费用，含长上下文费率。Claude 缓存写入按 5 分钟和 1 小时分别计价。"}
         </CardDescription>
         <CardAction>
           <Button size="icon-sm" variant="ghost" aria-label="刷新排行" disabled={loading} onClick={() => void load()}>
@@ -154,6 +154,11 @@ function Summary({ report }: { report: UsageRankingReport }) {
       {missing.length > 0 && (
         <p className="col-span-full text-xs break-all text-amber-700 dark:text-amber-400">
           缺价部分未计入金额和占比：{missing.join("、")}
+        </p>
+      )}
+      {totals.cacheTtlUnknown && (
+        <p className="col-span-full text-xs text-muted-foreground">
+          部分 Claude 缓存写入记录于区分 TTL 之前，按 5 分钟价估算；若实为 1 小时写入，实际费用更高。
         </p>
       )}
     </div>

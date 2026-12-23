@@ -129,11 +129,14 @@ function CycleCosts({ report: { costs } }: { report: QuotaBurnReport }) {
                   (at) => formatTime(at, true))).join("；")}
               </div>
             )}
+            {cycle?.cacheTtlUnknown && (
+              <div className="text-muted-foreground">部分缓存写入记录于区分 TTL 之前，按 5 分钟价估算</div>
+            )}
           </div>
         );
       })}
       <div className="text-[11px] text-muted-foreground">
-        按实际观测到的额度回落划分周期，只估算本订阅凭据经 Relay 的用量，缓存写入按短时计价。时区 {Intl.DateTimeFormat().resolvedOptions().timeZone}
+        按实际观测到的额度回落划分周期，只估算本订阅凭据经 Relay 的用量，缓存写入按 5 分钟和 1 小时分别计价。时区 {Intl.DateTimeFormat().resolvedOptions().timeZone}
       </div>
     </div>
   );

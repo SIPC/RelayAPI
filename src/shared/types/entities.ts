@@ -325,6 +325,8 @@ export interface UsageSnapshot {
   // Anthropic cache_creation_input_tokens, included in promptTokens. Undefined
   // where the provider does not report cache writes separately.
   cacheWriteTokens?: number;
+  // The 1-hour TTL part of cacheWriteTokens; undefined when not reported.
+  cacheWrite1hTokens?: number;
 }
 
 export interface CredentialUsageWindow {
@@ -452,6 +454,8 @@ export interface QuotaCycleCost {
   startGap: QuotaCycleGap | null;
   endGap: QuotaCycleGap | null;
   warnings: string[];
+  // Claude cache writes logged without a TTL split, priced at the 5-minute rate.
+  cacheTtlUnknown: boolean;
 }
 
 export interface QuotaBurnReport {
@@ -593,6 +597,8 @@ export interface AdminOverviewTotals {
 export interface UsageRankingTokens {
   costUsd: number;
   missingPrice: boolean;
+  // Claude cache writes logged without a TTL split, priced at the 5-minute rate.
+  cacheTtlUnknown: boolean;
   requests: number;
   errors: number;
   input: number;

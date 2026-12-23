@@ -823,6 +823,12 @@ function migrateLogDb(db: DatabaseSync) {
     ALTER TABLE api_key_usage_archive ADD COLUMN breakdown_truncated INTEGER NOT NULL DEFAULT 0;
     UPDATE api_key_usage_archive SET breakdown_truncated = 1 WHERE total_tokens > 0;
   `);
+
+  // The 1-hour part of cache_write_tokens, from Anthropic usage.cache_creation.
+  // NULL means the TTL split is unknown, and pricing uses the 5-minute rate.
+  applyMigration(db, "012_cache_write_ttl", (database) => {
+    addColumnIfMissing(database, "request_logs", "cache_write_1h_tokens", "INTEGER");
+  });
 }
 
 function addColumnIfMissing(

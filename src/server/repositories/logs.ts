@@ -105,8 +105,8 @@ export function appendRequestLog(input: RequestLogInput) {
         model, status_code, latency_ms, api_key_id, api_key_prefix,
         api_key_name, channel_id, channel_name, credential_id, credential_email,
         prompt_tokens, completion_tokens, total_tokens, cached_tokens,
-        cache_write_tokens, error_code, error_message
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        cache_write_tokens, cache_write_1h_tokens, error_code, error_message
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -131,6 +131,7 @@ export function appendRequestLog(input: RequestLogInput) {
       usage.totalTokens,
       usage.cachedTokens,
       usage.cacheWriteTokens ?? null,
+      usage.cacheWrite1hTokens ?? null,
       input.errorCode || null,
       input.errorMessage || null,
     );
@@ -1765,6 +1766,8 @@ function normalizeUsageSnapshot(usage?: UsageSnapshot): UsageSnapshot {
     cachedTokens: Math.max(0, Math.floor(numberValue(usage?.cachedTokens))),
     cacheWriteTokens: usage?.cacheWriteTokens === undefined ? undefined
       : Math.max(0, Math.floor(numberValue(usage.cacheWriteTokens))),
+    cacheWrite1hTokens: usage?.cacheWrite1hTokens === undefined ? undefined
+      : Math.max(0, Math.floor(numberValue(usage.cacheWrite1hTokens))),
   };
 }
 

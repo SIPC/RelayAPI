@@ -47,6 +47,8 @@ export class UsageTracker {
       this.usage.completionTokens = count(this.claude.output_tokens) ?? 0;
       this.usage.cachedTokens = count(this.claude.cache_read_input_tokens) ?? 0;
       this.usage.cacheWriteTokens = count(this.claude.cache_creation_input_tokens) ?? 0;
+      const oneHour = count(record(this.claude.cache_creation).ephemeral_1h_input_tokens);
+      if (oneHour !== undefined) this.usage.cacheWrite1hTokens = oneHour;
     } else {
       this.usage.promptTokens = count(raw.prompt_tokens ?? raw.input_tokens) ?? this.usage.promptTokens;
       this.usage.completionTokens = count(raw.completion_tokens ?? raw.output_tokens) ?? this.usage.completionTokens;

@@ -1,5 +1,6 @@
-// Standard USD per million tokens, 2026-12-21. Logs have no write TTL, so
-// estimate the short cache duration (OpenAI 30 minutes, Claude 5 minutes).
+// Standard USD per million tokens, checked 2026-12-23. write is the short
+// cache write (OpenAI 30 minutes, Claude 5 minutes). Claude 1-hour writes cost
+// 2x base input; rows logged without the TTL split are priced as 5 minutes.
 // https://developers.openai.com/api/docs/pricing
 // https://platform.claude.com/docs/en/about-claude/pricing
 type Rates = [input: number, read: number, output: number, write?: number];
@@ -30,7 +31,12 @@ const flat = new Map<string, Rates>([
   ["gpt-4o", [2.5, 1.25, 10]],
   ["gpt-4o-mini", [0.15, 0.075, 0.6]],
   ["claude-fable-5-2", [8, 0.2, 40, 10]],
+  ["claude-mythos-5-2", [8, 0.2, 40, 10]],
   ["claude-fable-5-1", [10, 0.25, 50, 12.5]],
+  ["claude-mythos-5-1", [10, 0.25, 50, 12.5]],
+  ["claude-fable-5", [10, 1, 50, 12.5]],
+  ["claude-mythos-5", [10, 1, 50, 12.5]],
+  ["claude-opus-5-6", [4, 0.2, 20, 5]],
   ["claude-opus-5-5", [4, 0.2, 20, 5]],
   ["claude-opus-5", [5, 0.5, 25, 6.25]],
   ["claude-opus-4-8", [5, 0.5, 25, 6.25]],
@@ -39,6 +45,7 @@ const flat = new Map<string, Rates>([
   ["claude-opus-4-5", [5, 0.5, 25, 6.25]],
   ["claude-opus-4-1", [15, 1.5, 75, 18.75]],
   ["claude-opus-4", [15, 1.5, 75, 18.75]],
+  ["claude-sonnet-5-6", [2, 0.1, 10, 2.5]],
   ["claude-sonnet-5-5", [2, 0.1, 10, 2.5]],
   ["claude-sonnet-5", [2, 0.2, 10, 2.5]],
   ["claude-sonnet-4-6", [3, 0.3, 15, 3.75]],
@@ -47,6 +54,8 @@ const flat = new Map<string, Rates>([
   ["claude-haiku-4-5", [1, 0.1, 5, 1.25]],
 ]);
 
+// Claude 4.6 and later bill the whole 1M window at these rates, so Claude never
+// takes the 272k tier; only Haiku 5.5 has its own over-100k prices.
 function standardRates(model: string, promptLength: number): Rates | undefined {
   // Clients append request options such as "(xhigh)" or "(1m)"; the price is the base model's.
   const id = model.trim().toLowerCase().replace(/^(openai|anthropic)\//, "").replace(/\s*\([^)]*\)$/, "")
@@ -67,17 +76,25 @@ export const PRICE_BANDS = "model, prompt_tokens > 100000, prompt_tokens > 27200
 export const PRICE_COLUMNS = `MAX(prompt_tokens) AS max_prompt,
   SUM(MAX(0, prompt_tokens - COALESCE(cached_tokens, 0) - COALESCE(cache_write_tokens, 0))) AS input,
   COALESCE(SUM(cached_tokens), 0) AS cached, COALESCE(SUM(cache_write_tokens), 0) AS cache_write,
+  COALESCE(SUM(cache_write_1h_tokens), 0) AS cache_write_1h,
+  COALESCE(SUM(CASE WHEN cache_write_1h_tokens IS NULL THEN cache_write_tokens END), 0) AS cache_write_no_ttl,
   SUM(completion_tokens) AS output, SUM(total_tokens) AS total`;
 
 export type PriceGroup = {
-  model: string; max_prompt: number; input: number; cached: number; cache_write: number; output: number; total: number;
+  model: string; max_prompt: number; input: number; cached: number; cache_write: number;
+  cache_write_1h: number; cache_write_no_ttl: number; output: number; total: number;
 };
 
 export function standardCost(group: PriceGroup) {
   const rates = standardRates(group.model, group.max_prompt);
   const [base, read, out, write] = rates ?? [0, 0, 0];
+  const oneHour = Number(group.cache_write_1h);
+  const claude = /claude/i.test(group.model);
   return {
-    costUsd: (group.input * base + group.cached * read + group.cache_write * (write ?? 0) + group.output * out) / 1e6,
+    costUsd: (group.input * base + group.cached * read + (group.cache_write - oneHour) * (write ?? 0)
+      + oneHour * base * 2 + group.output * out) / 1e6,
     missingPrice: (!rates && group.total > 0) || (group.cache_write > 0 && write === undefined),
+    // Claude cache writes without a TTL split, priced at the 5-minute rate.
+    cacheTtlUnknown: claude && Number(group.cache_write_no_ttl) > 0,
   };
 }

@@ -97,6 +97,7 @@ function cycleCosts(provider: "claude" | "codex", subject: string, credentialIds
     return {
       from: iso(cycle.start), to: iso(end), source: cycle.source, scheduledEnd: cycle.resetKey === null ? null : iso(cycle.resetKey * 60_000),
       costUsd: price.costUsd, requests: price.requests, emptyRequests: price.emptyRequests, startGap, endGap, warnings,
+      cacheTtlUnknown: price.cacheTtlUnknown,
     };
   }
   const current = cycles.length - 1;
@@ -120,8 +121,10 @@ function priceRequests(credentialIds: string[], from: number, to: number) {
   let requests = 0;
   let empty = 0;
   const missing = new Set<string>();
+  let cacheTtlUnknown = false;
   for (const group of groups) {
     const price = standardCost(group);
+    cacheTtlUnknown ||= price.cacheTtlUnknown;
     costUsd += price.costUsd;
     requests += group.requests - group.empty;
     empty += group.empty;
@@ -129,7 +132,7 @@ function priceRequests(credentialIds: string[], from: number, to: number) {
   }
   if (groups.some((group) => group.unsplit && /claude/i.test(group.model))) warnings.push("旧日志无法拆分缓存写入");
   if (missing.size) warnings.push(`缺价：${[...missing].join("、")}`);
-  return { costUsd, requests, emptyRequests: empty, missingPrice: missing.size > 0, warnings };
+  return { costUsd, requests, emptyRequests: empty, missingPrice: missing.size > 0, cacheTtlUnknown, warnings };
 }
 
 function burnWindow(

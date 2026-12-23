@@ -599,13 +599,16 @@ test("quota burn: Codex WHAM and header samples with reset jitter share a cycle;
 });
 
 test("Claude usage keeps cache writes separate from input", () => {
-  const raw = { input_tokens: 10, cache_creation_input_tokens: 20, cache_read_input_tokens: 30, output_tokens: 4 };
+  const raw = { input_tokens: 10, cache_creation_input_tokens: 20, cache_read_input_tokens: 30, output_tokens: 4,
+    cache_creation: { ephemeral_5m_input_tokens: 13, ephemeral_1h_input_tokens: 7 } };
   const tracker = new UsageTracker(true);
   tracker.consume({ type: "message_start", message: { usage: raw } });
   assert.equal(tracker.usage.promptTokens, 60);
   assert.equal(tracker.usage.cachedTokens, 30);
   assert.equal(tracker.usage.cacheWriteTokens, 20);
+  assert.equal(tracker.usage.cacheWrite1hTokens, 7);
   const message = extractUsageFromClaudeMessage({ usage: raw });
   assert.equal(message.promptTokens, 60);
   assert.equal(message.cacheWriteTokens, 20);
+  assert.equal(message.cacheWrite1hTokens, 7);
 });

@@ -169,12 +169,13 @@ function ranked(rows: Map<string, UsageRankingRow>) {
 }
 
 function emptyTokens(): UsageRankingTokens {
-  return { costUsd: 0, missingPrice: false, requests: 0, errors: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, weighted: 0 };
+  return { costUsd: 0, missingPrice: false, cacheTtlUnknown: false, requests: 0, errors: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, weighted: 0 };
 }
 
 function addTokens(target: UsageRankingTokens, add: UsageRankingTokens) {
   target.costUsd += add.costUsd;
   target.missingPrice ||= add.missingPrice;
+  target.cacheTtlUnknown ||= add.cacheTtlUnknown;
   target.requests += add.requests;
   target.errors += add.errors;
   target.input += add.input;

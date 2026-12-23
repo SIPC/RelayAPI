@@ -1110,6 +1110,8 @@ function mergeClaudeUsage(usage: UsageSnapshot, rawUsage: unknown) {
   if (inputTokens !== null || cacheCreationTokens !== null) {
     usage.cacheWriteTokens = cacheCreationTokens ?? usage.cacheWriteTokens ?? 0;
   }
+  const oneHour = integerValue(objectValue(data.cache_creation)?.ephemeral_1h_input_tokens);
+  if (oneHour !== null) usage.cacheWrite1hTokens = oneHour;
   usage.totalTokens = usage.promptTokens + usage.completionTokens;
 }
 
