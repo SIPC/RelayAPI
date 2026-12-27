@@ -70,6 +70,7 @@ import {
   type RequestLogInput,
 } from "@/src/server/repositories/logs";
 import { authenticateRelayRequest } from "@/src/server/services/apiKeys";
+import { releaseCredentialLease } from "@/src/server/repositories/credentialLeases";
 import {
   credentialLogLabel,
   recordChannelFailure,
@@ -670,6 +671,7 @@ async function forwardImagesStream(input: {
           responseFormat: input.imageRequest.responseFormat,
           streamPrefix: input.imageRequest.streamPrefix,
           requestedModel: input.imageRequest.model,
+          onCancel: () => releaseCredentialLease(input.channel.credentialId, input.channel.leaseId || ""),
           onFirstEvent: () => {
             input.timing?.mark("stream_first_token", "收到图片流首个事件");
           },
@@ -847,6 +849,7 @@ export async function handleChatCompletions(request: Request) {
               fallbackModel: model,
               toolNameMaps,
               trace: timing.modelTrace,
+              onCancel: () => releaseCredentialLease(channel!.credentialId, channel!.leaseId || ""),
               onFirstToken: () => {
                 timing.mark("stream_first_token", "收到首字输出");
               },
@@ -905,6 +908,7 @@ export async function handleChatCompletions(request: Request) {
             },
           )
         : null;
+      if (!body) releaseCredentialLease(channel.credentialId, channel.leaseId || "");
       return new Response(body, { status: 200, headers });
     }
 
@@ -1883,6 +1887,7 @@ async function forwardCodexStream(input: {
         {
           replay: input.replay,
           trace: timing?.modelTrace,
+          onCancel: () => releaseCredentialLease(channel.credentialId, channel.leaseId || ""),
           onTerminalError: event => codexErrorObject(reconcileCodexError({
             status: codexErrorStatus(event), text: JSON.stringify(event), headers: response.headers,
             channel, apiKey: logContext.apiKey, model, request: logContext.request,
@@ -1921,6 +1926,7 @@ async function forwardCodexStream(input: {
         },
       )
     : null;
+  if (!body) releaseCredentialLease(channel.credentialId, channel.leaseId || "");
   return new Response(body, { status: response.status, headers });
 }
 
@@ -1932,6 +1938,7 @@ function createCodexUsageMeterStream(
     onTerminalError?: (event: Record<string, unknown>) => Record<string, unknown>;
     onCompleted: (usage: UsageSnapshot) => void;
     onError: (error: unknown, usage: UsageSnapshot) => void;
+    onCancel: () => void;
     onFirstToken?: () => void;
   },
 ) {
@@ -2040,6 +2047,7 @@ function createCodexUsageMeterStream(
     },
     async cancel(reason) {
       canceled = true;
+      handlers.onCancel();
       handlers.trace?.finish("cancelled");
       try {
         await reader.cancel(reason);
@@ -2595,6 +2603,7 @@ async function handleClaudeNativeRequest(request: Request, countTokens: boolean)
   } catch (error) {
     appendErrorLog(request, startedAt, start, requestType, error, apiKey, channel, payload, timing);
     const status = error instanceof HttpError ? error.status : 500;
+    if (channel?.leaseId && status < 500) releaseCredentialLease(channel.credentialId, channel.leaseId);
     if (channel && status >= 500) recordChannelFailure(channel, {
       statusCode: status, message: error instanceof Error ? error.message : "Claude request failed",
     });

@@ -153,6 +153,7 @@ export function createImagesSseStream(
     responseFormat: ImageResponseFormat;
     streamPrefix: ImageStreamPrefix;
     requestedModel: string;
+    onCancel?: () => void;
     onCompleted: () => void;
     onError: (error: unknown) => void;
     onFirstEvent?: () => void;
@@ -253,6 +254,7 @@ export function createImagesSseStream(
       }
     },
     async cancel(reason) {
+      input.onCancel?.();
       await reader.cancel(reason);
       reader.releaseLock();
     },

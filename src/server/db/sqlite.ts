@@ -575,6 +575,15 @@ function migrateMainDb(db: DatabaseSync) {
       created_at TEXT NOT NULL
     ) STRICT;
   `);
+  applyMigration(db, "018_codex_credential_leases", `
+    CREATE TABLE credential_leases (
+      lease_id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      credential_id TEXT NOT NULL,
+      started_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX idx_credential_leases_credential ON credential_leases(provider, credential_id, started_at);
+  `);
 }
 
 function migrateLogDb(db: DatabaseSync) {

@@ -73,6 +73,7 @@ import { codexQuotaFloorState } from "@/src/server/services/codexQuota";
 import { getCredentialQuotaFloorPercent } from "@/src/server/services/settings";
 import { isCodexOverload } from "@/src/server/codex/overload";
 import { codexUseSiwc } from "@/src/server/codex/client";
+import { credentialLeaseCounts, releaseCredentialLease, reserveCredentialLease } from "@/src/server/repositories/credentialLeases";
 
 // Only request-local completion state lives in memory; account bindings live in SQLite.
 const claudeSessions = new WeakMap<ChannelRecord, {
@@ -321,21 +322,39 @@ export function selectChannel(input: {
       );
   }
 
-  const selected = selectRoutingItem(
-    candidates,
-    (candidate) => loadAdjustedPriority(candidate.channel.priority, candidate.channel.usageHealth),
-    (candidate) => candidate.channel.weight,
-    (candidate) => usageHealthScore(candidate.channel.usageHealth),
-  );
+  let remaining = candidates;
+  let selected: (typeof candidates)[number] | undefined;
+  let leaseId = "";
+  while (remaining.length) {
+    const candidate = selectRoutingItem(
+      remaining,
+      (item) => item.channel.priority,
+      (item) => item.channel.weight,
+      (item) => usageHealthScore(item.channel.usageHealth),
+    );
+    if (provider !== "codex") {
+      selected = candidate;
+      break;
+    }
+    const nextLease = randomId("lease");
+    if (reserveCredentialLease(candidate.credential.id, nextLease)) {
+      selected = candidate;
+      leaseId = nextLease;
+      break;
+    }
+    remaining = remaining.filter((item) => item.credential.id !== candidate.credential.id);
+  }
+  if (!selected) throw new HttpError(503, "no_available_channel", `No usable ${providerLabel(provider)} channel is available for this request`);
   const credential = getCredentialWithTokens(provider, selected.credential.id);
   if (!credential) {
+    if (leaseId) releaseCredentialLease(selected.credential.id, leaseId);
     throw new HttpError(
       503,
       `${provider}_credential_not_found`,
       `Selected ${providerLabel(provider)} channel credential was not found`,
     );
   }
-  const channel = { ...selected.channel, credentialId: credential.id };
+  const channel = { ...selected.channel, credentialId: credential.id, ...(leaseId ? { leaseId } : {}) };
   markChannelUsed(channel.id);
   markCredentialUsed(provider, credential.id);
   return { channel, credential };
@@ -449,17 +468,50 @@ function selectRequestChannel(
     });
     if (alternatives.length) candidates = alternatives;
   }
-  const selected = boundChannel || selectRoutingItem(candidates,
-    (candidate) => loadAdjustedPriority(candidate.channel.priority, candidate.channel.usageHealth),
-    (candidate) => candidate.channel.weight,
-    (candidate) => usageHealthScore(candidate.channel.usageHealth));
-  const selectedCredential = (boundChannel && selected.credentials.find((credential) => credential.id === binding!.credentialId)) || selectRoutingItem(selected.credentials,
-    (credential) => loadAdjustedPriority(credential.priority, credential.usageHealth), (credential) => credential.weight,
-    (credential) => usageHealthScore(credential.usageHealth),
-    (credential) => selected.channel.quotaWeighted ? quota.get(credential.id)?.multiplier ?? 1 : 1);
+  let selected: (typeof candidates)[number] | undefined;
+  let selectedCredential: CredentialRoutingRecord | undefined;
+  let leaseId = "";
+  let remaining = candidates;
+  while (remaining.length) {
+    const candidate = boundChannel || selectRoutingItem(remaining,
+      (item) => item.channel.provider === "codex"
+        ? item.channel.priority
+        : loadAdjustedPriority(item.channel.priority, item.channel.usageHealth),
+      (item) => item.channel.weight,
+      (item) => usageHealthScore(item.channel.usageHealth));
+    const credential = boundChannel?.credentials.find(item => item.id === binding!.credentialId) || selectRoutingItem(candidate.credentials,
+      (item) => candidate.channel.provider === "codex"
+        ? item.priority - item.activeRequests
+        : item.priority,
+      (item) => candidate.channel.provider === "codex"
+        ? loadAdjustedWeight(item.weight, item.activeRequests)
+        : item.weight,
+      (item) => usageHealthScore(item.usageHealth),
+      (item) => candidate.channel.quotaWeighted ? quota.get(item.id)?.multiplier ?? 1 : 1);
+    if (candidate.channel.provider !== "codex") {
+      selected = candidate;
+      selectedCredential = credential;
+      break;
+    }
+    const nextLease = randomId("lease");
+    if (reserveCredentialLease(credential.id, nextLease)) {
+      selected = candidate;
+      selectedCredential = credential;
+      leaseId = nextLease;
+      break;
+    }
+    remaining = remaining.map((item) => ({
+      ...item,
+      credentials: item.credentials.filter((itemCredential) => itemCredential.id !== credential.id),
+    })).filter((item) => item.credentials.length);
+  }
+  if (!selected || !selectedCredential) throw new HttpError(503, "no_available_channel", "No usable channel is available for this request");
   const credential = getCredentialWithTokens(selected.channel.provider, selectedCredential.id);
-  if (!credential) throw new HttpError(503, "upstream_credential_not_found", "Selected channel credential was not found");
-  const channel = { ...selected.channel, credentialId: credential.id };
+  if (!credential) {
+    if (leaseId) releaseCredentialLease(selectedCredential.id, leaseId);
+    throw new HttpError(503, "upstream_credential_not_found", "Selected channel credential was not found");
+  }
+  const channel = { ...selected.channel, credentialId: credential.id, ...(leaseId ? { leaseId } : {}) };
   markChannelUsed(channel.id);
   markCredentialUsed(channel.provider, credential.id);
   return { channel, credential };
@@ -484,11 +536,12 @@ function supportsOperation(channel: ChannelRecord, operation: UpstreamOperation)
 }
 
 export function recordChannelSuccess(channel: ChannelRecord) {
+  if (channel.provider === "codex") releaseCredentialLease(channel.credentialId, channel.leaseId || "");
   const session = claudeSessions.get(channel);
   // A late success must not undo a newer failure's cooldown or a rebind.
   if (session?.upstreamStarted &&
     !completeSessionBinding(session.binding, session.startedAt + session.ttlMs)) return;
-  clearCredentialCooldown(channel.provider, channel.credentialId);
+  clearCredentialCooldown(channel.provider, channel.credentialId, Boolean(channel.leaseId));
   const nextScore = clamp(channel.healthScore + 2, 0, 100);
   const next = updateChannel(channel.id, {
     status: nextScore >= 60 ? "healthy" : "degraded",
@@ -510,6 +563,7 @@ export function recordChannelFailure(
   input: { statusCode?: number | null; message?: string | null; retryAfterMs?: number | null },
 ) {
   const statusCode = input.statusCode ?? null;
+  if (channel.provider === "codex") releaseCredentialLease(channel.credentialId, channel.leaseId || "");
   const session = claudeSessions.get(channel);
   if (session?.upstreamStarted && (statusCode === null || statusCode === 408 ||
     statusCode === 401 || statusCode === 403 || statusCode === 429 || statusCode >= 500)) {
@@ -651,7 +705,10 @@ function recordCredentialFailure(
 function clearCredentialCooldown(
   provider: ChannelProvider,
   credentialId: string,
+  protectActiveCooldown = false,
 ) {
+  const current = provider === "codex" ? getCodexCredentialWithTokens(credentialId) : null;
+  if (protectActiveCooldown && current?.cooldownUntil && Date.parse(current.cooldownUntil) > Date.now()) return;
   updateCredential(provider, credentialId, {
     cooldownUntil: null,
     lastError: null,
@@ -660,6 +717,7 @@ function clearCredentialCooldown(
 
 type CredentialRoutingRecord = RoutableCredentialRecord & {
   usageHealth: CodexAccountUsageHealth;
+  activeRequests: number;
 };
 
 type RoutingCandidate<T> = {
@@ -690,6 +748,9 @@ function credentialRoutingMap(
     credentials.map((credential) => credential.id),
     { resetSinceById: credentialUsageHealthResetMap(credentials) },
   );
+  const leaseCounts = provider === "codex"
+    ? credentialLeaseCounts(credentials.map((credential) => credential.id))
+    : new Map<string, number>();
   return new Map(
     credentials.map((credential) => [
       credential.id,
@@ -697,6 +758,7 @@ function credentialRoutingMap(
         ...credential,
         usageHealth:
           healthByCredentialId[credential.id] || unusedUsageHealth(50),
+        activeRequests: leaseCounts.get(credential.id) || 0,
       },
     ]),
   );
@@ -721,8 +783,12 @@ function selectCredentialForChannel(
   }
   return selectRoutingItem(
     credentials,
-    (credential) => credential.priority,
-    (credential) => credential.weight,
+    (credential) => channel.provider === "codex"
+      ? credential.priority - credential.activeRequests
+      : credential.priority,
+    (credential) => channel.provider === "codex"
+      ? loadAdjustedWeight(credential.weight, credential.activeRequests)
+      : credential.weight,
     (credential) => usageHealthScore(credential.usageHealth),
     (credential) => quota.get(credential.id)?.multiplier ?? 1,
   );
@@ -887,15 +953,16 @@ function weightedPickHighestPriority<T>(candidates: RoutingCandidate<T>[]) {
 }
 
 function routingWeight(candidate: { weight: number; healthScore: number; quotaMultiplier: number }) {
-  return Math.max(1, candidate.weight) * Math.max(1, candidate.healthScore) * candidate.quotaMultiplier;
+  return Math.max(0.05, candidate.weight) * Math.max(1, candidate.healthScore) * candidate.quotaMultiplier;
 }
 
 function loadAdjustedPriority(priority: number, health: CodexAccountUsageHealth | undefined) {
-  // The health window is the only durable, cross-process load signal available
-  // during selection. Every five recent requests lowers the effective priority
-  // by one, while the success-rate score still controls the weight within a tier.
   const requestCount = Math.max(0, health?.requestCount ?? 0);
   return Math.max(0, priority - Math.floor(requestCount / 5));
+}
+
+function loadAdjustedWeight(weight: number, activeRequests: number) {
+  return Math.max(0.05, Math.max(1, weight) / (1 + Math.max(0, activeRequests)));
 }
 
 function usageHealthScore(health: CodexAccountUsageHealth | undefined) {

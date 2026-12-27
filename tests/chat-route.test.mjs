@@ -808,13 +808,16 @@ test("Codex Responses still reports an EOF without completion as a failure", asy
 
 test("canceling Codex Responses closes upstream without recording an upstream failure", { timeout: 5000 }, async () => {
   mode = "codex-socket-error";
-  const { channel, key, model } = setup("codex");
+  const { channel, key, model, id } = setup("codex");
+  const leases = getMainDb().prepare("SELECT count(*) AS n FROM credential_leases WHERE credential_id = ?");
   const response = await handleResponses(request(key, { model, input: "Hi", stream: true }, "/v1/responses"));
   const reader = response.body.getReader();
   await reader.read();
+  assert.equal(leases.get(id).n, 1);
   await reader.cancel("client disconnected");
   reader.releaseLock();
   await codexStreamClosed;
+  assert.equal(leases.get(id).n, 0);
   assert.equal(log(channel), undefined);
 });
 

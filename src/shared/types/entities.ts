@@ -305,6 +305,7 @@ export interface ChannelRecord {
   lastUsedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  leaseId?: string;
 }
 
 export interface RelayApiKeyContext {

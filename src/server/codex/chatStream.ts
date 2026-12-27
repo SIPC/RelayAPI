@@ -49,6 +49,7 @@ export function createOpenAIChatSseStream(
     trace?: ChatStreamState["trace"];
     toolNameMaps: ToolNameMaps | null;
     onFirstToken?: () => void;
+    onCancel?: () => void;
     onCompleted?: (usage: UsageSnapshot) => void;
     onError?: (error: unknown, usage: UsageSnapshot) => void;
   },
@@ -186,6 +187,7 @@ export function createOpenAIChatSseStream(
       })();
     },
     cancel() {
+      input.onCancel?.();
       input.trace?.finish("cancelled");
       canceled = true;
       clearHeartbeat();
