@@ -1,0 +1,62 @@
+"use client";
+import * as React from "react";
+import { adminRequest } from "@/lib/admin-api";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+
+type Evidence = {
+  id:string; start:number; end:number; slot:number; state:string; active:string|null; control:string;
+  group:{model:string;account:string;node:string;protocol:string;effort:string;route:string;task:string};
+  groups:({name:string;z:number;base:number;value:number}|null)[];
+  observed:number; eligible:number; scored:number; sessions:number; maxShare:number|null; merged:number|null; cutoff:number|null;
+  declarations:Record<string,number>; reference:{source?:string;reason?:string;counts:Record<string,number>;reasons:Record<string,number>};
+  attempts:[string,number,string|null,number,number,number|null][];
+};
+type Result={mode:string;reason?:string;more:boolean;rows:Evidence[]};
+const modes:Record<string,string>={off:'采集已关闭',collect:'仅采集，未评估',shadow:'后台评估，不展示结果',drift:'仅检测行为变化',identity:'行为变化与参考匹配'};
+const states:Record<string,string>={cold_start:'基线不足',insufficient_data:'样本不足',stable:'未见持续变化',watch:'待下一窗口确认',behavior_change:'推理行为变化',pacing_change:'传输或推理节奏变化'};
+const metrics:Record<string,string>={ttft:'首字 ms',wait:'首包后等待 ms',read50:'读块 P50 ms',read90:'读块 P90 ms',pause:'暂停率',speed:'字节/秒',share:'推理占比',reasoning:'推理 Token',output:'输出 Token'};
+const pct=(v:number|null)=>v===null?'未知':`${(v*100).toFixed(1)}%`;
+const date=(v:number)=>new Date(v).toLocaleString('zh-CN',{hour12:false});
+
+export function ModelWindows(){
+  const [query,setQuery]=React.useState({filters:'days=7',page:0});
+  const [data,setData]=React.useState<Result>();
+  const [error,setError]=React.useState(false);
+  React.useEffect(()=>{
+    const controller=new AbortController();
+    adminRequest<Result>(`/api/admin/model-windows?${query.filters}&page=${query.page}`,{signal:controller.signal,cache:'no-store'})
+      .then(r=>{if(!controller.signal.aborted)setData(r);}).catch(()=>{if(!controller.signal.aborted)setError(true);});
+    return ()=>controller.abort();
+  },[query]);
+  function load(filters:string,page:number){setError(false);setData(undefined);setQuery({filters,page});}
+  const visible=data && ['identity','drift'].includes(data.mode);
+  return <div className="grid min-w-0 gap-4">
+    <Card><CardHeader><CardTitle>模型观测</CardTitle><CardDescription>{error?'加载失败，请重试':data?modes[data.mode]:'正在读取窗口…'}{data?.reason && data.mode==='identity' && ` · 无法判断：${data.reason}`}</CardDescription></CardHeader>
+      <CardContent><form className="grid grid-cols-2 gap-2 lg:grid-cols-7" onSubmit={e=>{e.preventDefault();load(new URLSearchParams(new FormData(e.currentTarget) as unknown as Record<string,string>).toString(),0);}}>
+        <select aria-label="时间范围" name="days" defaultValue="7" className="rounded-md border bg-background px-2 text-sm">{[1,7,30,90].map(n=><option key={n} value={n}>近 {n} 天</option>)}</select>
+        {Object.entries({model:'转发模型',account:'账号标识',node:'节点标识',keys:'Key 标识',effort:'推理档位'}).map(([name,label])=><Input key={name} name={name} aria-label={label} placeholder={label} maxLength={128}/>)}
+        <Button>查询窗口</Button></form>
+        {visible && <p className="mt-3 text-xs text-muted-foreground">每 50 条有效样本一个窗口，按 UTC 每两小时结算，预留 5 分钟接收迟到数据。筛选 Key 只定位包含它的窗口。参考相似度不能证明执行模型。</p>}
+      </CardContent></Card>
+    {visible && !data.rows.length && <p className="p-6 text-center text-sm text-muted-foreground">没有符合条件的已结算窗口</p>}
+    {data?.rows.map(w=>{
+      const g=w.group,r=w.reference,accepted=Object.values(r.counts).reduce((a,b)=>a+b,0);
+      return <Card key={`${w.id}:${w.slot}`} className="min-w-0 break-words">
+        <CardHeader><CardTitle className="flex flex-wrap items-center gap-2"><span className="break-all">{g.model??'模型缺失'}</span><Badge variant="secondary">{states[w.state]}</Badge>{w.active && w.active!==w.state && <Badge variant="outline">未恢复：{states[w.active]}</Badge>}</CardTitle>
+          <CardDescription>{date(w.start)} 至 {date(w.end)} · 账号 {g.account.slice(0,10)} · 节点 {g.node.slice(0,10)} · {g.route} · {g.protocol} · {g.task} · {g.effort??'未指定推理档位'}</CardDescription></CardHeader>
+        <CardContent className="grid gap-4 text-sm md:grid-cols-[1fr_1.5fr_1.2fr]">
+          <section><h3 className="mb-2 font-medium">上游声明</h3><p>可见 {w.observed-(w.declarations.missing??0)}/{w.observed} · 冲突 {w.declarations.conflict??0}</p><p>一致 {w.declarations.match??0} · 不同 {w.declarations.mismatch??0}</p><p className="text-muted-foreground">有效 {w.eligible}/{w.observed} · 可评分 {w.scored}</p><p className="text-muted-foreground">已知会话 {w.sessions} · 最大占比 {pct(w.maxShare)}</p></section>
+          <section><h3 className="mb-2 font-medium">行为变化</h3>{w.groups.map((m,i)=><p key={i} className="tabular-nums">{['首字','节奏','推理与输出'][i]} · {m?`${metrics[m.name]} ${m.base.toFixed(2)} → ${m.value.toFixed(2)} (z ${m.z.toFixed(1)})`:'无法评分'}</p>)}<p className="text-muted-foreground">{w.control} · 合包 {pct(w.merged)}</p><p className="text-muted-foreground">{w.cutoff?`最早基线截止 ${date(w.cutoff)}`:'基线需跨 3 天且至少 200 条'}</p></section>
+          <section><h3 className="mb-2 font-medium">参考匹配</h3>{!accepted && <p>无法判断：{r.reason??(w.eligible?'样本均被拒识':'没有有效样本')}</p>}
+          {Object.entries(r.counts).map(([label,n])=><p key={label}>更接近 {label} 参考组：{n}/{w.eligible}（{pct(n/w.eligible)}）</p>)}
+          {r.source && <p className="text-muted-foreground">来源 {r.source} · 拒识 {w.eligible?pct(1-accepted/w.eligible):'无样本'}</p>}
+          {Object.entries(r.reasons).map(([k,n])=><p key={k}>{k} · {n}</p>)}</section>
+          {!!w.attempts.length && <details className="min-w-0 border-t pt-3 md:col-span-3"><summary className="cursor-pointer">查看脱敏尝试（{w.attempts.length}）</summary><div className="mt-2 max-h-56 overflow-auto font-mono text-xs">{w.attempts.map(([id,n,key,t,ms,share])=><p key={`${id}:${n}`} className="py-1">{date(t)} · {id.slice(-10)} #{n} · Key {key?.slice(0,10)??'未知'} · 首字 {ms.toFixed(1)} ms · 推理占比 {pct(share)}</p>)}</div></details>}
+        </CardContent></Card>;
+    })}
+    {visible && (query.page>0 || data.more) && <div className="flex justify-end gap-2">{[-1,1].map(d=><Button variant="outline" key={d} disabled={d<0?!query.page:!data.more} onClick={()=>load(query.filters,query.page+d)}>{d<0?'上一页':'下一页'}</Button>)}</div>}
+  </div>;
+}

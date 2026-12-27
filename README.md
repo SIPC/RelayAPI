@@ -200,6 +200,25 @@ WEB_ACCESS_KEY=relay_web_...
 
 设置后不会自动生成密钥文件。
 
+## Codex / OpenAI 模型观测
+
+`RELAY_MODEL_OBSERVATION_MODE` 未设置时默认 `identity`。这不会绕过参考门槛：没有独立可信参考、校准或盲测不合格时，页面只显示“无法判断”，仍继续采集和漂移检测。设为 `collect` 可只采集，设为 `drift` 只显示行为变化，设为 `shadow` 仅后台评估，设为 `off` 并重启可停止新采集；已有明细按保留期清理（默认 14 天）。不识别的值按关闭处理。
+
+`collect` 只在本地异步记录每次上游尝试的模型声明、匿名关联标识、用量和计时统计，不增加上游请求，不告警、不推断模型身份。观测表不保存正文、工具参数、凭据或完整网络包。原有完整请求日志开关独立生效。
+
+`RELAY_OBSERVATION_SECRET` 可选。未设置时，Relay 从本地加密密钥派生专用的观测密钥。更换观测密钥会改变匿名标识，历史数据不会自动重算。
+
+`identity` 只加载 `RELAY_REFERENCE_FILE` 指向的版本化 JSON，并且必须同时提供匹配的 `RELAY_REFERENCE_SHA256`。参考文件须标为 `verified`，包含独立数据集、校准参数、黄金样例和 4 类参考组 + unknown 的盲测矩阵；未知类拒识、候选误接收单侧 95% 上界、召回率和精确率未达门槛时自动拒识。分类器只使用脱敏的首字、节奏、推理和输出统计，不使用账号、Key、节点、日期、请求/响应模型名、额度或上游声明，也不会把 GPT-6 Luna 当作 GPT-5.6 Luna。
+
+后台每 2 小时结算非重叠窗口，固定 5 分钟水位线处理迟到数据。漂移基线取过去 7 个完整自然日、至少 200 个有效样本并跨 3 天，以中位数和 MAD 稳健标准化；首字/节奏/推理输出三组中至少两组连续两个窗口超过 2.0 才标记变化，连续三个窗口低于 1.0 后恢复。管理台的“模型观测”页面只展示变化证据、拒识原因、同期对照和脱敏 attempt，不发送外部告警。
+
+离线复核（Node 24+，使用脱敏副本）：
+
+1. `node scripts/model-replay.mjs LOG_DB features.json` 只读导出带会话标识的有效特征。省略输出文件则按当前模式计算并写入已结算窗口。首次运行仅结算最近一个完整时段，后续最多追赶一天。进入基线的历史数据须先排查故障和迁移，程序不能自行证明其稳定。
+2. 在隔离环境准备独立清单 `{source,dataset,records:[{id,fold,label,grade,evidence}]}`。`id` 是导出文件的键，每会话仅取一条，`fold` 依时间顺序为训练 0、校准 1、选阈值 2、未见账号盲测 3。每个账号日在相同路径和任务档内须包含 `6.3 Astra`、`5.6 Luna`、`6 Luna`、`6.2 Sol`，后两折还需 `unknown`。`grade` 须为 `verified`，`evidence` 指向独立执行记录，不得由上游声明填充。
+3. `node scripts/train-reference.mjs features.json manifest.json reference.json` 训练正则化逻辑回归并打印盲测矩阵（末列拒识）。只有审核人核对证据来源、切分和评测后，才能在服务端单独固定摘要并挂载只读文件。摘要仅保证文件一致，不能证明标签可信。当前每份文件覆盖一个路径与任务分层，其余分层拒识。不要将合成测试文件用于真实服务。
+4. `node --test tests/model-replay.test.mjs tests/model-reference.test.mjs` 执行本地合成回放；`node --expose-gc scripts/bench-observation.mjs` 比较采集与关闭时的转发开销，不包含长时间后台结算负载。
+
 ## Codex User-Agent
 
 发往 Codex 上游接口和额度刷新接口的 `User-Agent` 可在 Web 管理台的“全局设置”中配置，也可在单个 Codex 凭据的设置弹窗中单独覆盖。

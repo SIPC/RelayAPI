@@ -1,4 +1,5 @@
 import "server-only";
+import type { ModelTrace } from "@/src/server/http/modelTrace";
 
 export type ParsedCodexSseFrame = {
   frame: string;
@@ -10,6 +11,9 @@ export class CodexResponsesSseFramer {
   private pending = "";
   private outputItemsByIndex = new Map<number, unknown>();
   private outputItemsFallback: unknown[] = [];
+  private trace?: ModelTrace;
+
+  constructor(trace?: ModelTrace) { this.trace = trace; }
 
   push(text: string) {
     if (!text) {
@@ -81,8 +85,10 @@ export class CodexResponsesSseFramer {
 
     const event = parseMaybeJson<Record<string, unknown>>(data);
     if (!event) {
+      this.trace?.flags.add("parse_error");
       return { frame: ensureSseFrameTerminator(frame), data, event: null };
     }
+    this.trace?.observe(event);
 
     const eventType = stringValue(event.type);
     if (eventType === "response.output_item.done") {
@@ -161,8 +167,8 @@ export class CodexResponsesSseFramer {
   }
 }
 
-export function parseCodexSseFrames(text: string) {
-  const framer = new CodexResponsesSseFramer();
+export function parseCodexSseFrames(text: string, trace?: ModelTrace) {
+  const framer = new CodexResponsesSseFramer(trace);
   return [...framer.push(String(text || "")), ...framer.flush()];
 }
 

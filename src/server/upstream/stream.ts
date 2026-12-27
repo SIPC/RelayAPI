@@ -129,6 +129,7 @@ export async function readBodyBytes(body: ReadableStream<Uint8Array> | null, sig
 }
 
 export class SseTracker {
+  trace?: import("@/src/server/http/modelTrace").ModelTrace;
   readonly tokens: UsageTracker;
   completed = false;
   failure?: UpstreamFailure;
@@ -146,6 +147,7 @@ export class SseTracker {
   }
 
   push(chunk: Uint8Array, normalize = false) {
+    if (chunk.length) this.trace?.readChunk();
     return this.consume(this.decoder.decode(chunk, { stream: true }), normalize);
   }
 
@@ -207,9 +209,11 @@ export class SseTracker {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Not an object");
       value = parsed as Record<string, unknown>;
     } catch {
+      this.trace?.flags.add("parse_error");
       throw new UpstreamFailure("invalid_upstream_sse", "API upstream sent malformed SSE JSON");
     }
     const type = String(value.type || event);
+    this.trace?.observe(value.type ? value : { ...value, type });
     this.tokens.consume(value);
     this.images?.observe(type, value);
     this.failure ||= responseFailure({ ...value, type });
@@ -305,6 +309,7 @@ export function relaySseStream(body: ReadableStream<Uint8Array>, input: {
     },
     async pull(controller) {
       try {
+        input.tracker.trace?.resumeRead();
         while (!settled) {
           const { done, value } = await reader.read();
           if (settled) return;

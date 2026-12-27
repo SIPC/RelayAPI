@@ -1,6 +1,7 @@
 import "server-only";
 
 import { serverConfig } from "@/src/server/config/env";
+import { startAttempt } from "@/src/server/http/modelTrace";
 import { HttpError } from "@/src/server/http/errors";
 import type { StageTimer } from "@/src/server/http/stageTimer";
 import { proxiedFetch } from "@/src/server/net/proxy";
@@ -49,6 +50,7 @@ export function apiUpstreamUrl(provider: ApiUpstreamProvider, baseUrl: string, o
 export async function fetchApiUpstream(input: {
   request: Request;
   baseUrl: string;
+  channel?: { id: string };
   credential: UpstreamCredentialWithSecret;
   operation: UpstreamOperation;
   payload: Record<string, unknown> | FormData;
@@ -90,7 +92,17 @@ export async function fetchApiUpstream(input: {
     cancellation.signal,
     AbortSignal.timeout((input.streamTimeout ?? input.stream) ? serverConfig.streamRequestTimeoutMs : serverConfig.requestTimeoutMs),
   ]);
-  const send = () => proxiedFetch(url, { method: "POST", headers, body, signal, redirect: "manual" }, proxy);
+  const send = async () => {
+    const payload = input.payload instanceof FormData ? { model: input.payload.get("model") } : input.payload;
+    const trace = credential.provider === "openai" && startAttempt(input.timing, payload, {
+      account: credential.id, channel: input.channel?.id ?? "", route: proxy?.enabled ? "api:proxy" : "api:direct",
+      protocol: input.operation.startsWith("images_") ? "unsupported" : `${input.operation}_${input.stream ? "sse" : "json"}`,
+      session: input.request.headers.get("session_id") || ("prompt_cache_key" in payload ? payload.prompt_cache_key : null),
+    });
+    const result = await proxiedFetch(url, { method: "POST", headers, body, signal, redirect: "manual" }, proxy);
+    if (trace) trace.http(result.headers, result.status);
+    return result;
+  };
   let response: Response;
   try {
     response = input.timing
@@ -98,6 +110,7 @@ export async function fetchApiUpstream(input: {
       : await send();
   } catch (error) {
     // Transport errors can embed a URL, headers or the key in their cause chain.
+    input.timing?.modelTrace?.finish(input.request.signal.aborted ? "cancelled" : signal.aborted ? "timeout" : "failed");
     throw new HttpError(502, "upstream_connection_error", redactText(error instanceof Error ? error.message : "API upstream connection failed", credential.apiKey));
   }
   return { response, headers, signal, abort: () => cancellation.abort() };

@@ -1,6 +1,7 @@
 import "server-only";
 
 import { withAccountQuotaHeaders } from "@/src/server/http/accountQuota";
+import { startAttempt, type ModelTrace } from "@/src/server/http/modelTrace";
 import { HttpError } from "@/src/server/http/errors";
 
 import crypto from "node:crypto";
@@ -179,6 +180,10 @@ export async function codexFetch(
     const tier = stringValue(upstreamPayload.service_tier);
     headers["X-Codex-Routing-Hint"] = `model=${upstreamPayload.model}${tier ? `;tier=${tier}` : ""}`;
   }
+  const attempt = (protocol: string) => startAttempt(input.timing, upstreamPayload, {
+    account: credential.id, channel: input.channel.id, protocol, session: promptCacheKey,
+    route: `${publicApi ? "siwc" : "codex"}:${proxy?.enabled ? "proxy" : "direct"}`,
+  });
   if (useWebSocket && input.socket) {
     const beta = input.sourceHeaders.get("openai-beta");
     const wsHeaders: Record<string, string> = { ...headers, "OpenAI-Beta": beta?.includes("responses_websockets=") ? beta : "responses_websockets=2026-02-06" };
@@ -190,7 +195,9 @@ export async function codexFetch(
         wsHeaders.session_id = promptCacheKey;
       }
     }
+    const trace = attempt("responses_ws");
     const response = await input.socket.request({
+      trace,
       httpUrl: url,
       headers: wsHeaders,
       payload: upstreamPayload,
@@ -199,6 +206,7 @@ export async function codexFetch(
       credentialId: credential.id,
       timeoutMs: serverConfig.streamRequestTimeoutMs,
     });
+    if (!response.ok) trace?.http(response.headers, response.status);
     if (response.status !== 426 || upstreamPayload.previous_response_id || upstreamPayload.generate === false) {
       return {
         response: observePersistentResponse(withAccountQuotaHeaders(response, "codex", credential.id), upstreamPayload),
@@ -217,7 +225,12 @@ export async function codexFetch(
   }
   const send = async () => {
     const signal = AbortSignal.timeout(input.stream ? serverConfig.streamRequestTimeoutMs : serverConfig.requestTimeoutMs);
-    const post = (body: string | Blob) => proxiedFetch(url, { method: "POST", headers, body, signal }, proxy);
+    const post = async (body: string | Blob) => {
+      const trace = attempt(directImages ? "unsupported" : input.stream ? "responses_sse" : "responses_json");
+      const result = await proxiedFetch(url, { method: "POST", headers, body, signal }, proxy);
+      trace?.http(result.headers, result.status);
+      return result;
+    };
     if (compressed) {
       headers["Content-Encoding"] = "zstd";
       const result = await post(compressed);
@@ -329,6 +342,7 @@ export async function codexJson(
       () => response.text(),
     )) ?? (await response.text());
   const json = parseMaybeJson<unknown>(text);
+  if (isRecord(json)) input.timing?.modelTrace?.observe(json, "json");
   if (response.ok && json) rememberPersistentToolCall(upstreamPayload, json);
   return {
     response,
@@ -986,12 +1000,12 @@ function responseFormatToText(responseFormat: unknown, text: unknown = {}) {
   return out;
 }
 
-export function parseCodexSseResponse(text: string) {
+export function parseCodexSseResponse(text: string, trace?: ModelTrace) {
   const outputItemsByIndex = new Map<number, unknown>();
   const outputItemsFallback: unknown[] = [];
   let completed: Record<string, unknown> | null = null;
 
-  for (const frame of parseCodexSseFrames(text)) {
+  for (const frame of parseCodexSseFrames(text, trace)) {
     const event = frame.event;
     if (!event) {
       continue;

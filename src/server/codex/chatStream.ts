@@ -25,6 +25,7 @@ interface ToolCallStreamState {
 }
 
 interface ChatStreamState {
+  trace?: import("@/src/server/http/modelTrace").ModelTrace;
   id: string;
   created: number;
   model: string;
@@ -45,6 +46,7 @@ export function createOpenAIChatSseStream(
   upstreamBody: ReadableStream<Uint8Array>,
   input: {
     fallbackModel: string;
+    trace?: ChatStreamState["trace"];
     toolNameMaps: ToolNameMaps | null;
     onFirstToken?: () => void;
     onCompleted?: (usage: UsageSnapshot) => void;
@@ -73,6 +75,7 @@ export function createOpenAIChatSseStream(
       cachedTokens: 0,
     },
     onFirstToken: input.onFirstToken,
+    trace: input.trace,
   };
   let buffer = "";
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -118,6 +121,7 @@ export function createOpenAIChatSseStream(
             if (!value) {
               continue;
             }
+            if (value.byteLength) input.trace?.readChunk();
             buffer = processCodexSseForOpenAIChat(
               buffer + decoder.decode(value, { stream: true }),
               controller,
@@ -182,6 +186,7 @@ export function createOpenAIChatSseStream(
       })();
     },
     cancel() {
+      input.trace?.finish("cancelled");
       canceled = true;
       clearHeartbeat();
       void reader?.cancel().catch(() => undefined);
@@ -211,8 +216,10 @@ function processCodexSseForOpenAIChat(
     try {
       event = JSON.parse(data) as Record<string, unknown>;
     } catch {
+      state.trace?.flags.add("parse_error");
       continue;
     }
+    state.trace?.observe(event);
     handleCodexEventAsOpenAIChat(event, controller, encoder, state);
   }
 

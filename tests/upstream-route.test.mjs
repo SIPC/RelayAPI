@@ -196,7 +196,7 @@ afterEach(() => {
   assert.deepEqual(mockErrors, [], "The local HTTP mock must not hide a parsing/fixture failure");
   assert.deepEqual(blockedRequests, [], "API channels must not refresh OAuth tokens or contact remote upstreams");
   const db = getLogDb();
-  for (const table of ["request_logs", "request_log_details", "channel_health_events", "usage_records", "usage_daily_buckets"]) {
+  for (const table of ["request_logs", "request_log_details", "channel_health_events", "usage_records", "usage_daily_buckets", "model_observations"]) {
     const serialized = JSON.stringify(db.prepare("SELECT * FROM " + table).all());
     for (const secret of secrets) for (const value of new Set([secret, encodeURIComponent(secret), JSON.stringify(secret).slice(1, -1)])) {
       assert.ok(!serialized.includes(value), table + " must not contain an upstream API key");
@@ -356,6 +356,68 @@ for (const scenario of [
     assertLogged(fixture);
   });
 }
+
+test("default collection needs neither observation variable; explicit off suppresses writes", async t => {
+  const { observations } = await import("../src/server/repositories/observationQueue.ts");
+  const fixture = setup();
+  const payload = { ...payloadFor("responses", fixture.model), stream: true };
+  delete process.env.RELAY_OBSERVATION_SECRET;
+  delete process.env.RELAY_MODEL_OBSERVATION_MODE;
+  t.after(() => { delete process.env.RELAY_MODEL_OBSERVATION_MODE; });
+  const first = await run(fixture, "responses", payload);
+  const bytes = await first.text();
+  const observed = lastLog(fixture.channel).id;
+  process.env.RELAY_MODEL_OBSERVATION_MODE = "off";
+  const second = await run(fixture, "responses", payload);
+  assert.equal(second.status, first.status);
+  assert.equal(await second.text(), bytes);
+  const disabled = lastLog(fixture.channel).id;
+  assert.notEqual(observed, disabled);
+  observations.flush();
+  await t.waitFor(() => assert.equal(observations.pending.length, 0));
+  const rows = getLogDb().prepare("SELECT * FROM model_observations WHERE request_id IN (?, ?)").all(observed, disabled);
+  assert.deepEqual(rows.map(r => r.request_id), [observed]);
+  assert.equal(rows[0].terminal, "completed");
+  assert.match(rows[0].account_ref, /^[0-9a-f]{24}$/);
+  for (const marker of [text, fixture.credential.id, fixture.key.id, fixture.secret]) assert.ok(!JSON.stringify(rows).includes(marker));
+  assert.equal(getLogDb().prepare("SELECT count(*) n FROM model_detection_windows").get().n, 0);
+  assert.equal(calls.length, 2);
+});
+
+test("passive collection preserves OpenAI wire bytes and joins only observed attempts to logs", async t => {
+  const { observations } = await import("../src/server/repositories/observationQueue.ts");
+  const { getRequestLogDetail } = await import("../src/server/repositories/logs.ts");
+  const fixture = setup();
+  process.env.RELAY_OBSERVATION_SECRET = "synthetic-observer";
+  t.after(() => { delete process.env.RELAY_OBSERVATION_SECRET; delete process.env.RELAY_MODEL_OBSERVATION_MODE; });
+  for (const operation of ["chat", "responses"]) for (const stream of [true, false]) {
+    const payload = { ...payloadFor(operation, fixture.model), stream };
+    const send = async () => {
+      const response = await run(fixture, operation, payload);
+      assert.equal(response.status, 200);
+      return response.text();
+    };
+    process.env.RELAY_MODEL_OBSERVATION_MODE = "off";
+    const original = await send();
+    assert.deepEqual(getRequestLogDetail(lastLog(fixture.channel).id).diagnostics, []);
+    process.env.RELAY_MODEL_OBSERVATION_MODE = "collect";
+    assert.equal(await send(), original);
+    observations.flush();
+    await t.waitFor(() => assert.equal(observations.pending.length, 0));
+    assert.equal(observations.errors + observations.dropped, 0);
+    const [row] = getRequestLogDetail(lastLog(fixture.channel).id).diagnostics;
+    assert.equal(row.state, "match");
+    assert.equal(row.trace[0].model, fixture.model);
+    assert.equal(row.dimensions.relay_remap, false);
+    assert.equal(row.features.bytes_per_sec, null);
+    assert.equal(row.terminal, "completed");
+    assert.equal(row.events, stream ? 1 : 0);
+    assert.equal(row.ttft === null, !stream);
+    assert.ok(!JSON.stringify(row).includes(text));
+  }
+  assert.equal(calls.length, 8);
+  assert.equal(observations.dropped, 0);
+});
 
 for (const operation of ["images_generations", "images_edits"]) for (const stream of [false, true]) {
   test("OpenAI " + operation + " stream=" + stream + ": unregistered image model bypasses Codex policy and retains native JSON/SSE", { timeout: 15000 }, async () => {

@@ -86,6 +86,7 @@ export type AdminDashboardRequestLogRow = {
 };
 
 export type RequestLogDetail = {
+  diagnostics?: import("@/src/server/repositories/logs").PublicRequestLogDetail["diagnostics"];
   log: AdminDashboardRequestLogRow & {
     completed_at: string;
     error_message: string | null;

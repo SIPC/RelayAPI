@@ -32,6 +32,7 @@ const adminOverview = ((globalThis as { __relayAdminOverview?: {
 } }).__relayAdminOverview ??= { cache: null, pending: null });
 
 export interface RequestLogInput {
+  id?: string;
   startedAt: string;
   completedAt?: string;
   method: string;
@@ -97,7 +98,7 @@ export interface RequestLogDetailInput {
 export function appendRequestLog(input: RequestLogInput) {
   const usage = normalizeUsageSnapshot(input.usage);
   const completedAt = input.completedAt || new Date().toISOString();
-  const id = randomId("reqlog");
+  const id = input.id ?? randomId("reqlog");
   getLogDb()
     .prepare(
       `INSERT INTO request_logs (
@@ -306,6 +307,15 @@ export function pruneRequestLogs(
 
   db.exec("BEGIN");
   try {
+    for (const [table, column, days] of [
+      ["model_observations", "started_ms", process.env.RELAY_OBSERVATION_DAYS || 14],
+      ["model_detection_windows", "end_ms", process.env.RELAY_WINDOW_DAYS || 90],
+    ] as const) {
+      if (Number.isSafeInteger(Number(days)) && Number(days) > 0) {
+        db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${column} < ? LIMIT 5000)`)
+          .run(Date.now() - Number(days) * 86400000);
+      }
+    }
     deleted.requestLogDetails += changedRows(
       db
         .prepare("DELETE FROM request_log_details WHERE created_at < ?")
@@ -651,6 +661,7 @@ export interface PublicRequestLogRow {
 }
 
 export interface PublicRequestLogDetail {
+  diagnostics?: ReturnType<typeof modelReport>;
   log: PublicRequestLogRow & {
     completed_at: string;
     error_message: string | null;
@@ -707,6 +718,53 @@ export interface RequestLogQueryResult {
   avgLatencyMs: number;
 }
 
+function modelReport(id: string) {
+  const db = getLogDb();
+  const attempts = db.prepare(`SELECT * FROM model_observations WHERE request_id = ? ORDER BY attempt_no`).all(id);
+  return attempts.map(row => {
+    const recent = row.account_ref === "unknown" ? [] : db.prepare(`SELECT declaration_state, ttft_ms,
+        COALESCE(json_extract(features_json,'$[0]'), json_extract(features_json,'$.eligible')) AS eligible, request_id FROM model_observations
+        WHERE account_ref = ? AND forwarded_model = ? AND started_ms >= ? AND terminal = 'completed'
+        ORDER BY started_ms DESC LIMIT 500`).all(row.account_ref,row.forwarded_model, Date.now() - 7 * 86400000);
+    const traceRows = JSON.parse(String(row.model_trace_json)) as unknown[];
+    const dimensionRows = JSON.parse(String(row.dimensions_json)) as unknown[];
+    const featureRows = JSON.parse(String(row.features_json)) as unknown[];
+    const trace = Array.isArray(traceRows) ? traceRows.map(item => Array.isArray(item)
+      ? { source: String(item[0] || ""), model: String(item[1] ?? row.forwarded_model ?? ""), event: String(item[2] || ""), ms: Number(item[3] || 0) / 1000 }
+      : item) : [];
+    const dimensions = Array.isArray(dimensionRows) ? {
+      relay_remap: row.requested_model && row.forwarded_model ? row.requested_model !== row.forwarded_model : null,
+      key_ref: dimensionRows[0] as string | null, status: dimensionRows[1] as number | null,
+      request_ref: dimensionRows[2] as string | null, session_ref: dimensionRows[3] as string | null,
+      route_class: dimensionRows[4] as string | null, service_tier: dimensionRows[5] as string | null,
+      task_class: dimensionRows[6] as string | null, tool_count_bin: dimensionRows[7] as string | null,
+      parser_version: dimensionRows[8] as number | null, safety_candidate: dimensionRows[9] as string | null,
+      response_ref: dimensionRows[10] as string | null, clock_source: dimensionRows[11] as string | null,
+    } : dimensionRows;
+    const features = Array.isArray(featureRows) ? {
+      eligible: Boolean(featureRows[0]), ttfb_ms: featureRows[1] == null ? null : Number(featureRows[1]) / 1000,
+      header_ms: featureRows[2] == null ? null : Number(featureRows[2]) / 1000,
+      first_event_ms: featureRows[3] == null ? null : Number(featureRows[3]) / 1000,
+      total_ms: featureRows[4] == null ? null : Number(featureRows[4]) / 1000,
+      bytes_per_sec: Number(row.text_span_ms) > 0 ? 1000 * (Number(featureRows[7]) - Number(featureRows[8])) / Number(row.text_span_ms) : null,
+    } : featureRows;
+    return {
+      attempt: Number(row.attempt_no), account: String(row.account_ref), protocol: String(row.protocol), terminal: String(row.terminal),
+      requested: nullableString(row.requested_model), forwarded: nullableString(row.forwarded_model), state: String(row.declaration_state),
+      trace: trace as {model:string; event:string; source:string; ms:number}[],
+      flags: JSON.parse(String(row.flags_json)) as string[], effort: nullableString(row.effort), reasoning: row.reasoning_tokens as number | null,
+      ttft: row.ttft_ms as number | null, events: Number(row.text_events), reads: Number(row.text_reads),
+      dimensions: dimensions as {key_ref:string|null; relay_remap:boolean|null; status:number|null; request_ref:string|null},
+      features: features as {ttfb_ms:number|null; eligible:boolean; bytes_per_sec:number|null},
+      total: recent.length, requests: new Set(recent.map(r => r.request_id)).size,
+      visible: recent.filter(r => r.declaration_state !== "missing").length,
+      comparable: recent.filter(r => r.declaration_state === "match" || r.declaration_state === "mismatch").length,
+      mismatch: recent.filter(r => r.declaration_state === "mismatch").length,
+      timed: recent.filter(r => r.ttft_ms !== null).length, eligible: recent.filter(r => r.eligible).length,
+    };
+  });
+}
+
 export function getRequestLogDetail(id: string): PublicRequestLogDetail | null {
   const row = getLogDb()
     .prepare(
@@ -741,6 +799,7 @@ export function getRequestLogDetail(id: string): PublicRequestLogDetail | null {
     .get(id) as Record<string, unknown> | undefined;
 
   return {
+    diagnostics: modelReport(id),
     log: {
       ...toPublicRequestLogRow(attachApiKeyNames([row])[0] || row),
       completed_at: String(row.completed_at || ""),

@@ -1,4 +1,5 @@
 import "server-only";
+import type { ModelTrace } from "@/src/server/http/modelTrace";
 
 export interface StageTimingEntry {
   name: string;
@@ -9,6 +10,9 @@ export interface StageTimingEntry {
 }
 
 export interface StageTimer {
+  modelTrace?: ModelTrace;
+  requestModel?: unknown;
+  keyRef?: string;
   time<T>(name: string, label: string, fn: () => T): T;
   timeAsync<T>(name: string, label: string, fn: () => Promise<T>): Promise<T>;
   start(name: string, label: string): StageHandle;

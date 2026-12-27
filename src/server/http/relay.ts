@@ -211,6 +211,8 @@ export async function handleOpenAIResponses(request: Request) {
       }),
     );
     const model = stringValue(input.model) || serverConfig.codexDefaultModel;
+    timing.requestModel = input.model;
+    timing.keyRef = apiKey.id;
     const selected = timing.time("select_channel", "选择通道", () =>
       selectChannelForRequest({ operation: "responses", model, apiKey: apiKey!,
         request: { payload: input!, headers: request.headers } }),
@@ -270,7 +272,7 @@ export async function handleOpenAIResponses(request: Request) {
       "parse_upstream_response",
       "解析上游响应",
       () =>
-        parseCodexSseResponse(result.text) ||
+        parseCodexSseResponse(result.text, timing.modelTrace) ||
         result.json || { raw: result.text },
     );
     const usage = timing.time("extract_usage", "提取 Token 用量", () =>
@@ -731,6 +733,8 @@ export async function handleChatCompletions(request: Request) {
       readJsonObject(request),
     );
     const model = stringValue(input.model) || serverConfig.codexDefaultModel;
+    timing.requestModel = input.model;
+    timing.keyRef = apiKey.id;
     const selected = timing.time("select_channel", "选择通道", () =>
       selectChannelForRequest({ operation: "chat", model, apiKey: apiKey!,
         request: { payload: input!, headers: request.headers } }),
@@ -823,6 +827,7 @@ export async function handleChatCompletions(request: Request) {
             {
               fallbackModel: model,
               toolNameMaps,
+              trace: timing.modelTrace,
               onFirstToken: () => {
                 timing.mark("stream_first_token", "收到首字输出");
               },
@@ -922,7 +927,7 @@ export async function handleChatCompletions(request: Request) {
     const raw = timing.time(
       "parse_upstream_response",
       "解析上游响应",
-      () => parseCodexSseResponse(result.text) || result.json,
+      () => parseCodexSseResponse(result.text, timing.modelTrace) || result.json,
     );
     const usage = timing.time("extract_usage", "提取 Token 用量", () =>
       extractUsageFromCodexResponse(raw),
@@ -1082,6 +1087,8 @@ async function forwardSelectedApiRequest(input: {
   // Send the name the channel lists, so openai/gpt-5.4 reaches a gpt-5.4 upstream and the reverse.
   const requested = stringValue(input.payload instanceof FormData ? input.payload.get("model") : input.payload.model);
   const upstreamModel = apiChannelModel(channel, requested) ?? requested;
+  input.timing.requestModel = requested;
+  input.timing.keyRef = input.apiKey.id;
   let payload = input.payload;
   if (upstreamModel !== requested) {
     if (payload instanceof FormData) {
@@ -1600,6 +1607,8 @@ async function handleRawCodexProxy(
     );
     const stream = input.streamFromPayload ? payload.stream !== false : false;
     const model = stringValue(payload.model) || serverConfig.codexDefaultModel;
+    timing.requestModel = rawPayload.model;
+    timing.keyRef = apiKey.id;
     const selected = timing.time("select_channel", "选择通道", () =>
       selectChannel({ model, apiKey: apiKey!, connection: payload.previous_response_id ? input.socket : undefined }),
     );
@@ -1810,6 +1819,7 @@ async function forwardCodexStream(input: {
         tapStream(response.body, fullLog ? upstreamCapture : null, timing),
         {
           replay: input.replay,
+          trace: timing?.modelTrace,
           onCompleted: (usage) => {
             recordChannelSuccess(channel);
             appendSuccessLog({
@@ -1849,6 +1859,7 @@ function createCodexUsageMeterStream(
   upstreamBody: ReadableStream<Uint8Array>,
   handlers: {
     replay?: ReturnType<typeof reasoningReplay>;
+    trace?: StageTimer["modelTrace"];
     onCompleted: (usage: UsageSnapshot) => void;
     onError: (error: unknown, usage: UsageSnapshot) => void;
     onFirstToken?: () => void;
@@ -1856,7 +1867,7 @@ function createCodexUsageMeterStream(
 ) {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  const framer = new CodexResponsesSseFramer();
+  const framer = new CodexResponsesSseFramer(handlers.trace);
   const reader = upstreamBody.getReader();
   let canceled = false;
   let usage = emptyUsage();
@@ -1918,10 +1929,12 @@ function createCodexUsageMeterStream(
         // A frame can span several upstream chunks (a large tools list echoed in
         // response.created does). pull() is not called again unless it enqueued,
         // so keep reading until a frame comes out or the upstream ends.
+        handlers.trace?.resumeRead();
         while (true) {
           const { value, done } = await reader.read();
           if (canceled) return;
           if (done) break;
+          if (value.byteLength) handlers.trace?.readChunk();
           if (processText(decoder.decode(value, { stream: true }), controller) > 0) {
             return;
           }
@@ -1950,6 +1963,7 @@ function createCodexUsageMeterStream(
     },
     async cancel(reason) {
       canceled = true;
+      handlers.trace?.finish("cancelled");
       try {
         await reader.cancel(reason);
       } finally {
@@ -2037,6 +2051,7 @@ function appendSuccessLog(input: {
     requestType: input.requestType,
     stream: input.stream,
     model: input.model,
+    id: input.timing?.modelTrace?.id,
     statusCode: input.statusCode,
     latencyMs: Date.now() - input.start,
     apiKeyId: input.apiKey.id,
@@ -2051,6 +2066,7 @@ function appendSuccessLog(input: {
     errorCode: input.errorCode,
     errorMessage: input.errorMessage,
   };
+  input.timing?.modelTrace?.finish(input.statusCode >= 400 || input.errorCode ? "failed" : "success");
   const logId = input.timing
     ? input.timing.time("append_summary_log", "写入概要日志", () =>
         appendRequestLogWithAutoPrune(logPayload),
@@ -2090,6 +2106,7 @@ function appendErrorLog(
     path: new URL(request.url).pathname,
     requestType,
     stream: false,
+    id: timing?.modelTrace?.id,
     statusCode,
     latencyMs: Date.now() - start,
     apiKeyId: apiKey?.id,
@@ -2103,6 +2120,7 @@ function appendErrorLog(
     errorCode: error instanceof HttpError ? error.code : "internal_error",
     errorMessage: error instanceof Error ? error.message : String(error),
   };
+  timing?.modelTrace?.finish(request.signal.aborted ? "cancelled" : error instanceof Error && error.name === "TimeoutError" ? "timeout" : "failed");
   const logId = timing
     ? timing.time("append_summary_log", "写入概要日志", () =>
         appendRequestLogWithAutoPrune(logPayload),
@@ -2524,6 +2542,8 @@ async function handleCodexClaudeMessages(input: {
   requestType: string;
 }) {
   const { request, startedAt, start, timing, apiKey, channel, payload, model, requestType } = input;
+  timing.requestModel = payload.model;
+  timing.keyRef = apiKey.id;
   const { payload: converted, toolNameMaps } = timing.time("normalize_payload", "Messages 转换为 Codex Payload", () =>
     claudeMessagesToCodex(payload));
   if (input.countTokens) {
@@ -2556,7 +2576,7 @@ async function handleCodexClaudeMessages(input: {
   const result = await codexJson("/responses", converted, {
     stream: true, sourceHeaders: request.headers, channel, promptCacheKey, timing,
   });
-  const raw = parseCodexSseResponse(result.text) || result.json;
+  const raw = parseCodexSseResponse(result.text, timing.modelTrace) || result.json;
   const context = {
     request, startedAt, start, apiKey, channel, requestType, model, stream: false,
     credentialEmail: result.credential.email, requestBody: payload, forwardedBody: result.upstreamPayload,

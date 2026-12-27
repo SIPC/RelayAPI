@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 
 import { QuotaBurnPanel } from "@/components/quota-burn-panel";
+import { ModelWindows } from "@/components/model-windows";
 import { UpstreamCredentialsPanel } from "@/components/upstream-credentials-panel";
 import { UsageRankingCard } from "@/components/usage-ranking-card";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -191,6 +192,7 @@ type AdminDashboardProps = {
 
 type SectionId =
   | "overview"
+  | "models"
   | "apiKeys"
   | "credentials"
   | "proxyPool"
@@ -684,6 +686,7 @@ export function AdminDashboard({
       icon: FileTextIcon,
       count: requestLogs.length,
     },
+    { id: "models", label: "模型观测", description: "行为与参考", icon: ActivityIcon },
     {
       id: "settings",
       label: "设置",
@@ -843,6 +846,7 @@ export function AdminDashboard({
           </aside>
 
           <section className="min-w-0">
+            {activeSection === "models" && <ModelWindows />}
             {activeSection === "overview" && (
               <OverviewSection
                 calendar={calendar}
@@ -8063,6 +8067,7 @@ function RequestLogDetailDialog({
               </div>
             </div>
 
+            {detail?.diagnostics?.map(report => <ModelDiagnostics key={report.attempt} report={report} />)}
             {!body ? (
               <EmptyState
                 icon={FileTextIcon}
@@ -8134,6 +8139,34 @@ function RequestLogDetailDialog({
       </DialogContent>
     </Dialog>
   );
+}
+
+function ModelDiagnostics({ report: r }: { report: NonNullable<RequestLogDetail["diagnostics"]>[number] }) {
+  const labels: Record<string, string> = { match: "一致", mismatch: "不同", missing: "未声明", conflict: "声明冲突", unresolved: "无法比较" };
+  const rate = (n: number, d: number) => d ? `${formatPercent(100*n/d)} (${n}/${d})` : "样本不足";
+  const ms = (n: number | null) => n === null ? "未测" : `${n.toFixed(1)} ms`;
+  const header = r.trace.findLast(e => e.source.endsWith("openai-model"));
+  const body = r.trace.findLast(e => e.source === "model" || e.source === "response.model");
+  return <section aria-label="上游声明" className="grid gap-3 rounded-lg border p-4 text-sm break-all">
+    <div className="flex flex-wrap items-center gap-2 font-medium">上游声明 · 第 {r.attempt} 次尝试
+      <Badge variant="secondary">{labels[r.state]}</Badge>
+      {r.dimensions.relay_remap && <Badge variant="outline">本地映射</Badge>}
+      {r.flags.includes("stream_changed") && <Badge variant="outline">流内变化</Badge>}
+    </div>
+    <div className="text-xs text-muted-foreground">账号 {r.account.slice(0,10)} · Key {r.dimensions.key_ref?.slice(0,10) ?? "未知"} · {r.protocol} · {r.dimensions.status ?? "无状态码"} · {r.terminal}</div>
+    <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      {[["请求",r.requested],["实际转发",r.forwarded],["头部声明",header?.model],["响应模型字段",body?.model]].map(([label,value]) =>
+        <div key={label}><div className="text-xs text-muted-foreground">{label}</div>{value ?? "未知"}</div>)}
+    </div>
+    <div className="text-xs">首包 {ms(r.features.ttfb_ms)} · 可见首字 {ms(r.ttft)} · 推理强度 {r.effort ?? "未指定"} · 推理 Token {r.reasoning ?? "未知"} · {r.events} 个文本事件 / {r.reads} 个读块</div>
+    {!!r.trace.length && <div className="max-h-32 overflow-auto rounded-md bg-muted/50 p-2 font-mono text-xs">
+      {r.trace.map((e,i) => <div key={i}>+{e.ms.toFixed(1)} ms · {e.model} · {e.event} · {e.source}</div>)}
+      {r.flags.includes("trace_truncated") && "仅保留前 16 条声明"}
+    </div>}
+    <div className="border-t pt-3 text-xs">同账号、同转发模型近 7 天最近 {r.total} 次成功尝试（{r.requests} 个请求，最多 500 次）</div>
+    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs"><span>声明可见 {rate(r.visible,r.total)}</span><span>可比声明不同 {rate(r.mismatch,r.comparable)}</span><span>可见首字 {rate(r.timed,r.total)}</span><span>节奏样本 {rate(r.eligible,r.total)}</span></div>
+    <div className="text-xs text-muted-foreground">上游声明不能证明执行模型。行为变化与参考匹配请查看「模型观测」的分组窗口。</div>
+  </section>;
 }
 
 function StageTimingsBlock({

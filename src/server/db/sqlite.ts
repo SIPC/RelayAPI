@@ -837,6 +837,60 @@ function migrateLogDb(db: DatabaseSync) {
   applyMigration(db, "012_cache_write_ttl", (database) => {
     addColumnIfMissing(database, "request_logs", "cache_write_1h_tokens", "INTEGER");
   });
+
+  applyMigration(db, "013_model_observations", `
+    CREATE TABLE IF NOT EXISTS model_observations (
+      request_id TEXT NOT NULL,
+      attempt_no INTEGER NOT NULL,
+      started_ms INTEGER NOT NULL,
+      account_ref TEXT NOT NULL,
+      node_ref TEXT NOT NULL,
+      channel_ref TEXT,
+      protocol TEXT NOT NULL,
+      requested_model TEXT,
+      forwarded_model TEXT,
+      declaration_state TEXT NOT NULL,
+      model_trace_json TEXT NOT NULL DEFAULT '[]',
+      effort TEXT,
+      terminal TEXT NOT NULL,
+      input_tokens INTEGER,
+      cached_tokens INTEGER,
+      output_tokens INTEGER,
+      reasoning_tokens INTEGER,
+      ttft_ms REAL,
+      text_events INTEGER NOT NULL DEFAULT 0,
+      text_reads INTEGER NOT NULL DEFAULT 0,
+      text_span_ms REAL,
+      dimensions_json TEXT NOT NULL DEFAULT '{}',
+      features_json TEXT NOT NULL DEFAULT '{}',
+      flags_json TEXT NOT NULL DEFAULT '[]',
+      feature_version INTEGER NOT NULL,
+      PRIMARY KEY (request_id, attempt_no)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS mo_acct_time
+      ON model_observations(account_ref, forwarded_model, started_ms);
+    CREATE INDEX IF NOT EXISTS mo_time ON model_observations(started_ms);
+    CREATE TABLE IF NOT EXISTS model_detection_windows (
+      cohort_id TEXT NOT NULL,
+      start_ms INTEGER NOT NULL,
+      end_ms INTEGER NOT NULL,
+      detector_version TEXT NOT NULL,
+      eligible_n INTEGER NOT NULL,
+      observed_n INTEGER NOT NULL,
+      drift_state TEXT NOT NULL,
+      candidate TEXT,
+      calibrated_score REAL,
+      evidence_json TEXT NOT NULL,
+      PRIMARY KEY (cohort_id, start_ms, detector_version)
+    ) STRICT;
+    CREATE INDEX mw_end ON model_detection_windows(end_ms);
+  `);
+  applyMigration(db, "014_model_replay", `
+    ALTER TABLE model_observations ADD COLUMN received_ms INTEGER;
+    CREATE INDEX mo_received ON model_observations(received_ms);
+    CREATE TABLE model_baselines (bucket TEXT PRIMARY KEY, cutoff INTEGER NOT NULL, stats TEXT NOT NULL) STRICT;
+    CREATE TABLE model_replay (version TEXT PRIMARY KEY, watermark INTEGER NOT NULL) STRICT;
+  `);
 }
 
 function addColumnIfMissing(

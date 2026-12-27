@@ -25,6 +25,7 @@ export class CodexSocket {
   }
 
   async request(input: {
+    trace?: import("@/src/server/http/modelTrace").ModelTrace;
     httpUrl: string;
     headers: Record<string, string>;
     payload: Record<string, unknown>;
@@ -57,11 +58,13 @@ export class CodexSocket {
       this.channelId = input.channelId;
       this.credentialId = input.credentialId;
       ws.once("close", () => agent?.destroy());
+      if (input.trace) ws.once("upgrade", res => input.trace?.http(res.headers, 101));
       const rejection = await new Promise<Response | null>((resolve, reject) => {
         ws.once("open", () => resolve(null));
         ws.on("error", reject);
         ws.once("unexpected-response", (_, response) => {
           const status = response.statusCode || 502;
+          input.trace?.http(response.headers, status);
           const result = new Headers();
           for (const [key, value] of Object.entries(response.headers)) {
             if (typeof value === "string" && /^(x-codex-|retry-after)/i.test(key)) result.set(key, value);

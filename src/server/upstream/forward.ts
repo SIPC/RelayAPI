@@ -97,6 +97,7 @@ export async function forwardApiKeyRequest(input: {
     streamTimeout: downstreamStream,
   });
   const { response } = upstream;
+  const trace = input.timing?.modelTrace;
   const upstreamHeaders = copyApiUpstreamHeaders(response.headers);
   for (const [name, value] of upstreamHeaders) upstreamHeaders.set(name, redactText(value, credential.apiKey));
   const headers = new Headers(upstreamHeaders);
@@ -110,6 +111,8 @@ export async function forwardApiKeyRequest(input: {
   function report(statusCode: number, tokens: UsageSnapshot, failure?: UpstreamFailure, body?: unknown) {
     if (reported) return;
     reported = true;
+    trace?.finish(failure?.code === "downstream_cancelled" || input.request.signal.aborted ? "cancelled" :
+      upstream.signal.aborted ? "timeout" : failure ? "failed" : "success");
     input.onResult({
       statusCode,
       usage: { ...tokens },
@@ -155,6 +158,7 @@ export async function forwardApiKeyRequest(input: {
       : operation === "responses" ? "responses"
         : operation.startsWith("images_") ? "images" : "chat";
     const tracker = new SseTracker(protocol, input.payload instanceof FormData ? input.payload.get("n") : json?.n);
+    tracker.trace = trace;
     let body: ReadableStream<Uint8Array> = response.body;
     if (conversion) {
       body = validatedClaudeStream(body, tracker, capture);
@@ -208,6 +212,7 @@ export async function forwardApiKeyRequest(input: {
   let value: unknown;
   try { value = JSON.parse(text); } catch { /* Preserve upstream HTTP error bodies, including plain text. */ }
   if (operation !== "count_tokens") usage.consume(value);
+  if (value && typeof value === "object") trace?.observe(value as Record<string, unknown>, "json");
   let failure = responseFailure(value);
   if (!response.ok) failure ||= new UpstreamFailure("upstream_http_error", `API upstream returned HTTP ${response.status}`);
   if (response.ok && converted) {
