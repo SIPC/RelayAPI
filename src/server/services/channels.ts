@@ -323,7 +323,7 @@ export function selectChannel(input: {
 
   const selected = selectRoutingItem(
     candidates,
-    (candidate) => candidate.channel.priority,
+    (candidate) => loadAdjustedPriority(candidate.channel.priority, candidate.channel.usageHealth),
     (candidate) => candidate.channel.weight,
     (candidate) => usageHealthScore(candidate.channel.usageHealth),
   );
@@ -450,11 +450,11 @@ function selectRequestChannel(
     if (alternatives.length) candidates = alternatives;
   }
   const selected = boundChannel || selectRoutingItem(candidates,
-    (candidate) => candidate.channel.priority,
+    (candidate) => loadAdjustedPriority(candidate.channel.priority, candidate.channel.usageHealth),
     (candidate) => candidate.channel.weight,
     (candidate) => usageHealthScore(candidate.channel.usageHealth));
   const selectedCredential = (boundChannel && selected.credentials.find((credential) => credential.id === binding!.credentialId)) || selectRoutingItem(selected.credentials,
-    (credential) => credential.priority, (credential) => credential.weight,
+    (credential) => loadAdjustedPriority(credential.priority, credential.usageHealth), (credential) => credential.weight,
     (credential) => usageHealthScore(credential.usageHealth),
     (credential) => selected.channel.quotaWeighted ? quota.get(credential.id)?.multiplier ?? 1 : 1);
   const credential = getCredentialWithTokens(selected.channel.provider, selectedCredential.id);
@@ -630,10 +630,16 @@ function codexCredentialEligible(id: string, request: { headers: Headers; native
 function recordCredentialFailure(
   provider: ChannelProvider,
   credentialId: string,
-  input: { statusCode?: number | null; message?: string | null },
+  input: { statusCode?: number | null; message?: string | null; retryAfterMs?: number | null },
 ) {
   const statusCode = input.statusCode ?? null;
-  const cooldownMs = statusCode === 429 ? 5 * 60 * 1000 : 15 * 60 * 1000;
+  // Honor the provider's account-scoped retry hint, with a small floor to cover
+  // concurrent requests already in flight. Keep the old five-minute ceiling so
+  // a malformed or very large hint cannot strand a credential indefinitely.
+  const hintedMs = input.retryAfterMs && input.retryAfterMs > 0 ? input.retryAfterMs : 0;
+  const cooldownMs = statusCode === 429
+    ? Math.min(5 * 60 * 1000, Math.max(30 * 1000, hintedMs))
+    : 15 * 60 * 1000;
   const cooldownUntil = new Date(Date.now() + cooldownMs).toISOString();
   updateCredential(provider, credentialId, {
     cooldownUntil,
@@ -882,6 +888,14 @@ function weightedPickHighestPriority<T>(candidates: RoutingCandidate<T>[]) {
 
 function routingWeight(candidate: { weight: number; healthScore: number; quotaMultiplier: number }) {
   return Math.max(1, candidate.weight) * Math.max(1, candidate.healthScore) * candidate.quotaMultiplier;
+}
+
+function loadAdjustedPriority(priority: number, health: CodexAccountUsageHealth | undefined) {
+  // The health window is the only durable, cross-process load signal available
+  // during selection. Every five recent requests lowers the effective priority
+  // by one, while the success-rate score still controls the weight within a tier.
+  const requestCount = Math.max(0, health?.requestCount ?? 0);
+  return Math.max(0, priority - Math.floor(requestCount / 5));
 }
 
 function usageHealthScore(health: CodexAccountUsageHealth | undefined) {

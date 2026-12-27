@@ -2557,7 +2557,8 @@ async function handleClaudeNativeRequest(request: Request, countTokens: boolean)
     };
     if (!result.response.ok) {
       const body = await result.response.text();
-      recordChannelFailure(channel, { statusCode: result.response.status, message: body.slice(0, 500) });
+      recordChannelFailure(channel, { statusCode: result.response.status, message: body.slice(0, 500),
+        retryAfterMs: codexRetryAfterMs(result.response.headers, body) });
       appendSuccessLog({ ...context, statusCode: result.response.status, usage: emptyUsage(),
         errorCode: "upstream_error", errorMessage: body.slice(0, 500), upstreamBody: body });
       let errorPayload;
@@ -2662,7 +2663,8 @@ async function handleCodexClaudeMessages(input: {
   };
   if (!result.response.ok) {
     replay?.reject(result.text);
-    recordChannelFailure(channel, { statusCode: result.response.status, message: result.text.slice(0, 500) });
+    recordChannelFailure(channel, { statusCode: result.response.status, message: result.text.slice(0, 500),
+      retryAfterMs: codexRetryAfterMs(result.response.headers, result.text) });
     appendSuccessLog({ ...context, statusCode: result.response.status, usage: emptyUsage(),
       errorCode: "upstream_error", errorMessage: result.text.slice(0, 500) });
     const status = result.response.status;
