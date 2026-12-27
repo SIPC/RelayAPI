@@ -33,10 +33,11 @@ class ObservationQueue {
     this.sending = Math.min(100, this.pending.length);
     try {
       if (!this.worker) {
-        const worker = new Worker(path.join(process.cwd(), "scripts/observation-writer.mjs"), { workerData: serverConfig.logDbPath });
+        // Turbopack merges its globals into workerData and discards primitive values.
+        const worker = new Worker(path.join(process.cwd(), "scripts/observation-writer.mjs"), { workerData: { dbPath: serverConfig.logDbPath } });
         this.worker = worker;
         worker.on("message", ok => this.complete(ok));
-        worker.on("error", () => { this.errors++; });
+        worker.on("error", () => { if (++this.errors === 1) console.warn("Model observation writer unavailable"); });
         worker.on("exit", () => {
           if (this.worker !== worker) return;
           this.worker = undefined;

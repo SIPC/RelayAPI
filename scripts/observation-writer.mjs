@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 
-const db = new DatabaseSync(workerData, { timeout: 25 });
+const db = new DatabaseSync(workerData.dbPath, { timeout: 25 });
 const insert = db.prepare(`INSERT INTO model_observations (
   request_id, attempt_no, started_ms, account_ref, node_ref, channel_ref, protocol,
   requested_model, forwarded_model, declaration_state, model_trace_json, effort, terminal,
@@ -18,7 +18,7 @@ let running = false;
 function replay() {
   if (running) return;
   try {
-    const job = new Worker(join(import.meta.dirname, 'model-replay.mjs'), {workerData});
+    const job = new Worker(join(process.cwd(), 'scripts/model-replay.mjs'), {workerData: {dbPath:workerData.dbPath}});
     running = true;
     job.on('error', () => console.warn('Model replay unavailable'));
     job.on('exit', () => { running = false; });

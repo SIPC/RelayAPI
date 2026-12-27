@@ -14,33 +14,50 @@ type Evidence = {
   declarations:Record<string,number>; reference:{source?:string;reason?:string;counts:Record<string,number>;reasons:Record<string,number>};
   attempts:[string,number,string|null,number,number,number|null][];
 };
-type Result={mode:string;reason?:string;more:boolean;rows:Evidence[]};
+type Result={mode:string;reason?:string;more:boolean;rows:Evidence[];baseline?:Baseline[];baselineTotal:number};
+type Baseline={bucket:string;group:Evidence['group'];samples:number;sessions:number|null;days:number;dates?:number[];requiredSamples:number;requiredDays:number;progress:number;state:'cold_start'|'ready'|'insufficient_data';missing:string[];cutoff?:number};
 const modes:Record<string,string>={off:'采集已关闭',collect:'仅采集，未评估',shadow:'后台评估，不展示结果',drift:'仅检测行为变化',identity:'行为变化与参考匹配'};
 const states:Record<string,string>={cold_start:'基线不足',insufficient_data:'样本不足',stable:'未见持续变化',watch:'待下一窗口确认',behavior_change:'推理行为变化',pacing_change:'传输或推理节奏变化'};
 const metrics:Record<string,string>={ttft:'首字 ms',wait:'首包后等待 ms',read50:'读块 P50 ms',read90:'读块 P90 ms',pause:'暂停率',speed:'字节/秒',share:'推理占比',reasoning:'推理 Token',output:'输出 Token'};
 const pct=(v:number|null)=>v===null?'未知':`${(v*100).toFixed(1)}%`;
 const date=(v:number)=>new Date(v).toLocaleString('zh-CN',{hour12:false});
+const baselineStates={cold_start:'建立中',ready:'已就绪',insufficient_data:'数据不足'};
 
 export function ModelWindows(){
-  const [query,setQuery]=React.useState({filters:'days=7',page:0});
+  const [query,setQuery]=React.useState({filters:'days=7',page:0,baselinePage:0});
   const [data,setData]=React.useState<Result>();
   const [error,setError]=React.useState(false);
   React.useEffect(()=>{
     const controller=new AbortController();
-    adminRequest<Result>(`/api/admin/model-windows?${query.filters}&page=${query.page}`,{signal:controller.signal,cache:'no-store'})
+    adminRequest<Result>(`/api/admin/model-windows?${query.filters}&page=${query.page}&baselinePage=${query.baselinePage}`,{signal:controller.signal,cache:'no-store'})
       .then(r=>{if(!controller.signal.aborted)setData(r);}).catch(()=>{if(!controller.signal.aborted)setError(true);});
     return ()=>controller.abort();
   },[query]);
-  function load(filters:string,page:number){setError(false);setData(undefined);setQuery({filters,page});}
+  function load(filters:string,page:number,baselinePage=0){setError(false);setData(undefined);setQuery({filters,page,baselinePage});}
   const visible=data && ['identity','drift'].includes(data.mode);
   return <div className="grid min-w-0 gap-4">
     <Card><CardHeader><CardTitle>模型观测</CardTitle><CardDescription>{error?'加载失败，请重试':data?modes[data.mode]:'正在读取窗口…'}{data?.reason && data.mode==='identity' && ` · 无法判断：${data.reason}`}</CardDescription></CardHeader>
       <CardContent><form className="grid grid-cols-2 gap-2 lg:grid-cols-7" onSubmit={e=>{e.preventDefault();load(new URLSearchParams(new FormData(e.currentTarget) as unknown as Record<string,string>).toString(),0);}}>
         <select aria-label="时间范围" name="days" defaultValue="7" className="rounded-md border bg-background px-2 text-sm">{[1,7,30,90].map(n=><option key={n} value={n}>近 {n} 天</option>)}</select>
         {Object.entries({model:'转发模型',account:'账号标识',node:'节点标识',keys:'Key 标识',effort:'推理档位'}).map(([name,label])=><Input key={name} name={name} aria-label={label} placeholder={label} maxLength={128}/>)}
-        <Button>查询窗口</Button></form>
-        {visible && <p className="mt-3 text-xs text-muted-foreground">每 50 条有效样本一个窗口，按 UTC 每两小时结算，预留 5 分钟接收迟到数据。筛选 Key 只定位包含它的窗口。参考相似度不能证明执行模型。</p>}
+        <Button type="submit">查询</Button></form>
+        {visible && <p className="mt-3 text-xs text-muted-foreground">每 50 条有效样本一个窗口，按 UTC 每两小时结算，预留 5 分钟接收迟到数据。筛选 Key 只定位包含它的分组和窗口。参考相似度不能证明执行模型。</p>}
       </CardContent></Card>
+    {data?.baseline && <Card className="min-w-0"><CardHeader><CardTitle>基线建立进度 · {data.baselineTotal} 组</CardTitle>
+      <CardDescription>进度取样本量和天数达标比例中的较低值，不代表准确率或身份概率。有效会话仅统计可识别的去重会话，不设门槛。</CardDescription>
+      <CardDescription>按账号、模型、路径和请求规模分组。近 7 个 UTC 日期含今天，时间筛选仅影响窗口。{data.mode==='collect'?'仅采集模式不冻结基线。':'已就绪组展示冻结时的数据，结算仅使用完整日期。'}</CardDescription></CardHeader>
+      <CardContent className="grid gap-3">
+        {!data.baseline.length && <p className="text-sm text-muted-foreground">暂无匹配的观测数据，无法判断基线进度。</p>}
+        {data.baseline.map(({group:g,...b})=><section key={b.bucket} className="min-w-0 rounded-lg border p-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2"><span className="break-all font-medium">{g.model??'模型缺失'} · 账号 {g.account.slice(0,10)}</span><Badge variant={b.state==='ready'?'default':'secondary'}>{baselineStates[b.state]} · {b.state}</Badge></div>
+          <p className="mt-1 break-all text-xs text-muted-foreground">节点 {g.node.slice(0,10)} · {g.route} · {g.protocol} · {g.task} · {g.effort??'未指定档位'} · 分组 {b.bucket.slice(0,8)}</p>
+          <div className="mt-3 flex flex-wrap justify-between gap-2 tabular-nums"><span>有效样本 {b.samples} / {b.requiredSamples}</span><span>有效会话 {b.sessions??'未知'}</span><span>覆盖 {b.days} / {b.requiredDays} 天</span><strong>采集进度 {b.progress}%</strong></div>
+          <div role="progressbar" aria-label="基线采集进度" aria-valuenow={b.progress} className="my-2 h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary" style={{width:`${b.progress}%`}} /></div>
+          <p className="text-xs text-muted-foreground">覆盖日期：{b.dates?.map(d=>new Date(d*86400000).toISOString().slice(0,10)).join('、') || (b.days?'未知':'暂无')}</p>
+          <p className="mt-1 text-xs">{b.cutoff?`基线已冻结 · 截止 ${date(b.cutoff)}`:b.progress===100?b.missing.join('；'):`数据不足：${b.missing.join('；')}`}</p>
+        </section>)}
+        {(query.baselinePage>0 || data.baselineTotal>6) && <div className="flex items-center justify-end gap-2 text-sm"><Button variant="outline" disabled={!query.baselinePage} onClick={()=>load(query.filters,query.page,query.baselinePage-1)}>上一组</Button>{query.baselinePage+1} / {Math.ceil(data.baselineTotal/6)}<Button variant="outline" disabled={(query.baselinePage+1)*6>=data.baselineTotal} onClick={()=>load(query.filters,query.page,query.baselinePage+1)}>下一组</Button></div>}
+      </CardContent></Card>}
     {visible && !data.rows.length && <p className="p-6 text-center text-sm text-muted-foreground">没有符合条件的已结算窗口</p>}
     {data?.rows.map(w=>{
       const g=w.group,r=w.reference,accepted=Object.values(r.counts).reduce((a,b)=>a+b,0);
@@ -57,6 +74,6 @@ export function ModelWindows(){
           {!!w.attempts.length && <details className="min-w-0 border-t pt-3 md:col-span-3"><summary className="cursor-pointer">查看脱敏尝试（{w.attempts.length}）</summary><div className="mt-2 max-h-56 overflow-auto font-mono text-xs">{w.attempts.map(([id,n,key,t,ms,share])=><p key={`${id}:${n}`} className="py-1">{date(t)} · {id.slice(-10)} #{n} · Key {key?.slice(0,10)??'未知'} · 首字 {ms.toFixed(1)} ms · 推理占比 {pct(share)}</p>)}</div></details>}
         </CardContent></Card>;
     })}
-    {visible && (query.page>0 || data.more) && <div className="flex justify-end gap-2">{[-1,1].map(d=><Button variant="outline" key={d} disabled={d<0?!query.page:!data.more} onClick={()=>load(query.filters,query.page+d)}>{d<0?'上一页':'下一页'}</Button>)}</div>}
+    {visible && (query.page>0 || data.more) && <div className="flex justify-end gap-2">{[-1,1].map(d=><Button variant="outline" key={d} disabled={d<0?!query.page:!data.more} onClick={()=>load(query.filters,query.page+d,query.baselinePage)}>{d<0?'上一页':'下一页'}</Button>)}</div>}
   </div>;
 }

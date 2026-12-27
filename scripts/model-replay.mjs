@@ -3,16 +3,7 @@ import { workerData, isMainThread } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 import { writeFileSync } from 'node:fs';
 import { loadReference } from './model-reference.mjs';
-import { sample, day, period, freeze, windowResult, controls } from './model-window.mjs';
-
-const lag=300000;
-function* read(db,start,end) {
-  const query=db.prepare(`SELECT * FROM model_observations WHERE received_ms>=? AND received_ms<? AND feature_version=2`);
-  for (const row of query.iterate(start,end+lag)) {
-    const s=sample(row);
-    if (s.time>=start && s.time<end && row.received_ms<=s.time+lag) yield s;
-  }
-}
+import { read, lag, day, period, freeze, windowResult, controls } from './model-window.mjs';
 
 export function replay(db,now=Date.now(),env=process.env) {
   const mode=env.RELAY_MODEL_OBSERVATION_MODE??'identity';
@@ -40,7 +31,7 @@ export function replay(db,now=Date.now(),env=process.env) {
     if (missing.size) {
       for (const s of read(db,cutoff-7*day,cutoff)) {
         const a=missing.get(s.bucket);
-        if (s.x && a) a.push({time:s.time,x:s.x});
+        if (s.x && a) a.push({time:s.time,x:s.x,session:s.session});
       }
       for (const [key,a] of missing) {
         const base=freeze(a,cutoff);
@@ -75,7 +66,7 @@ export function replay(db,now=Date.now(),env=process.env) {
 }
 if (!isMainThread || (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href)) {
   const output=isMainThread && process.argv[3];
-  const db=new DatabaseSync(isMainThread?process.argv[2]:workerData,{timeout:250,readOnly:!!output});
+  const db=new DatabaseSync(isMainThread?process.argv[2]:workerData.dbPath,{timeout:250,readOnly:!!output});
   try {
     if (output) {
       const data={};

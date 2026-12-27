@@ -1,6 +1,14 @@
 import { fields, transform, classify, digest } from './model-reference.mjs';
 
 export const day=86400000, period=7200000;
+export const lag=300000, requiredSamples=200, requiredDays=3;
+export function* read(db,start,end) {
+  const query=db.prepare(`SELECT * FROM model_observations WHERE received_ms>=? AND received_ms<? AND feature_version=2`);
+  for (const row of query.iterate(start,end+lag)) {
+    const s=sample(row);
+    if (s.time>=start && s.time<end && row.received_ms<=s.time+lag) yield s;
+  }
+}
 const bin=(n,edges)=>n==null?-1:edges.filter(edge=>n>=edge).length;
 export function sample(r) {
   const f=JSON.parse(r.features_json), d=JSON.parse(r.dimensions_json);
@@ -23,16 +31,17 @@ function median(a) {
   return v.length?(v[(v.length-1)>>1]+v[v.length>>1])/2:null;
 }
 export function freeze(rows,cutoff) {
-  const days=new Set(rows.map(s=>Math.floor(s.time/day))).size;
-  if (rows.length<200 || days<3) return null;
+  const dates=[...new Set(rows.map(s=>Math.floor(s.time/day)))].sort((a,b)=>a-b);
+  const days=dates.length;
+  if (rows.length<requiredSamples || days<requiredDays) return null;
   const stats=fields.map((_,i)=>{
     const raw=rows.filter(s=>Number.isFinite(s.x[i]));
-    if (raw.length<200 || new Set(raw.map(s=>Math.floor(s.time/day))).size<3) return null;
+    if (raw.length<requiredSamples || new Set(raw.map(s=>Math.floor(s.time/day))).size<requiredDays) return null;
     const v=raw.map(s=>transform(s.x[i],i)), m=median(v), mad=median(v.map(n=>Math.abs(n-m)));
     // No calibrated noise floor yet. A constant signal cannot vote.
     return mad>0?{m,mad,base:median(raw.map(s=>s.x[i]))}:null;
   });
-  return {cutoff,n:rows.length,days,stats};
+  return {cutoff,n:rows.length,days,dates,sessions:new Set(rows.map(s=>s.session).filter(Boolean)).size,stats};
 }
 function scores(rows) {
   const effects=fields.map((name,i)=>{
