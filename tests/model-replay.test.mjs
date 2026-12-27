@@ -36,12 +36,17 @@ test('synthetic replay: frozen baseline, two votes, recovery, incomplete and ind
   const put=db.prepare(`INSERT INTO model_observations (${columns}) VALUES (${columns.map(()=>'?')})`);
   db.exec('BEGIN');
   for (const account of ['account-01','account-02']) {
-    for(let i=0;i<210;i++)put.run(...Object.values(row('custom',i,start-(3+i%3)*day+i*1000,false,account)));
+    for(let i=0;i<105;i++)put.run(...Object.values(row('custom',i,start-(3+i%3)*day+i*1000,false,account)));
     for(let i=0;i<251;i++)put.run(...Object.values(row('custom',i+210,start+5000+i*1000,i<100,account)));
   }
   for(let i=0;i<50;i++)put.run(...Object.values(row('another',i,start+i*1000)));
   db.exec('COMMIT');
   const now=start+period+300000;
+  db.prepare('INSERT INTO model_replay VALUES(?,?)').run('v1:identity',start+period);
+  const original=sample(row('custom',0,start));
+  const legacy=digest(original.id+original.scope);
+  db.prepare('INSERT INTO model_baselines VALUES(?,?,?)').run(legacy,start-7*day,'{"n":999}');
+  assert.notEqual(original.bucket,sample({...row('custom',0,start),effort:'low'}).bucket);
   for(const mode of ['off','collect'])assert.equal(replay(db,now,{RELAY_MODEL_OBSERVATION_MODE:mode}),0);
   assert.equal(replay(db,now,{}),13);
   assert.equal(replay(db,now,{}),0);
@@ -54,7 +59,10 @@ test('synthetic replay: frozen baseline, two votes, recovery, incomplete and ind
   assert.equal(windows[0].sessions,50);
   assert.match(windows[0].reference.reason,/缺少/);
   assert.equal(all.find(w=>w.group.model==='another').state,'cold_start');
-  assert.equal(db.prepare('SELECT count(*) n FROM model_baselines WHERE stats!=?').get('null').n,2);
+  // Two accounts share one compatible primary baseline; the incomplete model stays unfrozen.
+  const frozen=db.prepare("SELECT json_extract(stats,'$.n') AS n FROM model_baselines WHERE bucket=?");
+  assert.equal(frozen.get(original.bucket).n,210);
+  assert.equal(frozen.get(legacy).n,999);
 });
 
 test('separate sessions, dates, held-out account, unknown challenge and exact reference scope', t=>{

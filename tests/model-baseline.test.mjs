@@ -34,3 +34,11 @@ test('independent paths cannot pool samples; dates limit progress and sessions a
   assert.equal(pending.state,'cold_start');
   assert.match(pending.missing[0],/冻结/);
 });
+
+test('primary baseline pools compatible paths while retaining them for filtering',()=>{
+  const rows=[sample(0), {...sample(1),group:{...sample(1).group,account:'other',node:'node-2'}}];
+  const [status]=baselineStatuses(rows);
+  assert.equal(status.samples,2);
+  assert.equal(status.paths.length,2);
+  assert.deepEqual(status.group,{model:'model',effort:'high',task:'text'});
+});

@@ -17,9 +17,11 @@ export function sample(r) {
   const group={account,node,model,protocol,effort,version,route,task,channel:r.channel_ref};
   const ratio=r.input_tokens>0 && r.cached_tokens!=null && r.cached_tokens<=r.input_tokens?r.cached_tokens/r.input_tokens:null;
   const scope=JSON.stringify([node,route,protocol,effort,task,version,tier,tools,bin(r.input_tokens,[8000,32000,128000,272000]),bin(ratio,[.5,.9,.99]),bin(r.output_tokens,[128,512,2048])]);
-  const id=digest(JSON.stringify(group)), bucket=digest(id+scope);
-  const time=r.started_ms+Math.round(f[4]/1000);
+  // Keep individual paths for controls and reference matching, not for baseline training.
+  const id=digest(JSON.stringify(group));
   const tool=version===3 && task.endsWith('tool');
+  const bucket=digest(JSON.stringify(['primary-v2',model,effort,tool?'tool':'text']));
+  const time=r.started_ms+Math.round(f[4]/1000);
   const read=tool?f[16]:f[10], out=r.output_tokens, reasoning=r.reasoning_tokens<=out?r.reasoning_tokens:null;
   const reads=tool?f[14]:r.text_reads, events=tool?f[11]:r.text_events;
   const first=tool && f[5]!=null?f[5]/1000:r.ttft_ms;

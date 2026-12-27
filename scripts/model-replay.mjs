@@ -8,10 +8,11 @@ import { read, lag, day, period, freeze, windowResult, controls } from './model-
 export function replay(db,now=Date.now(),env=process.env) {
   const mode=env.RELAY_MODEL_OBSERVATION_MODE??'identity';
   if (!['shadow','drift','identity'].includes(mode)) return 0;
-  const version=`v1:${mode}`;
+  // Never carry votes or a watermark across baseline definitions.
+  const version=`v2:${mode}`;
   const until=Math.floor((now-lag)/period)*period;
   const saved=db.prepare('SELECT watermark FROM model_replay WHERE version=?').get(version);
-  let start=Math.max(saved?.watermark??until-period,until-day);
+  let start=Math.max(saved?.watermark??until-day,until-day);
   if (start>=until) return 0;
   const ref=mode==='identity'?loadReference(env,now):{reason:'当前模式仅检测漂移'};
   const lookup=db.prepare('SELECT * FROM model_baselines WHERE bucket=?');

@@ -38,22 +38,26 @@ export async function GET(request: Request) {
     const days = [1, 7, 30, 90].find(n => String(n) === params.get("days")) ?? 7;
     const page = Math.max(0, Math.min(10000, Math.floor(Number(params.get("page")) || 0)));
     const filters = ["detector_version=?", "end_ms>=?"];
-    const args: (number|string)[] = [`v1:${mode}`,Date.now()-days*86400000];
-    for (const field of ["account","node","model","effort","keys"]) {
+    const args: (number|string)[] = [`v2:${mode}`,Date.now()-days*86400000];
+    const terms: [string,string][]=[];
+    for (const field of ["account","node","model","effort","keys","route","protocol","channel"]) {
       const value=params.get(field)?.trim().slice(0,128);
       if (value) {
+        terms.push([field,value.toLowerCase()]);
         filters.push(`instr(lower(json_extract(evidence_json,'$.${field==='keys'?'keys':'group.'+field}')), lower(?))>0`);
         args.push(value);
       }
     }
     const ref = mode === "identity" ? loadReference() : {reason:"仅检测漂移"};
     const offset=Math.max(0,Math.min(10000,Math.floor(Number(params.get('baselinePage'))||0)))*6;
-    const matches=(await baselineSnapshot()).filter(b=>['account','node','model','effort','keys'].every(field=>{
-      const value=params.get(field)?.trim().slice(0,128).toLowerCase();
-      return !value || String(field==='keys'?b.keys:b.group[field]??'').toLowerCase().includes(value);
-    }));
-    const baseline=matches.slice(offset,offset+6).map(b=>({...b,keys:undefined}));
-    const baselineTotal=matches.length;
+    const matches=(await baselineSnapshot()).filter(b=>b.paths.some(path=>terms.every(([field,value])=>{
+      const actual=field==='model'||field==='effort'?b.group[field]:path[field];
+      return String(actual??'').toLowerCase().includes(value);
+    })));
+    const models=Object.entries(Object.groupBy(matches,b=>b.group.model));
+    const baseline=models.slice(offset,offset+6).map(([model,items])=>({model,
+      tracks:items!.map(b=>({...b,paths:undefined}))}));
+    const baselineTotal=models.length;
     if (mode==='collect') {
       return Response.json({mode, rows: [], baseline,baselineTotal},{headers:{'Cache-Control':'no-store'}});
     }

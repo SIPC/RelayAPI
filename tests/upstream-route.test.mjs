@@ -420,7 +420,10 @@ test("tool baselines use distinct argument reads, never text or terminal timing"
   for (const id of ['merged','short','failed']) assert.equal(rows[id].x,null);
   assert.equal(rows.declared.x[0],20);
   assert.equal(rows.plain.x[0],20);
-  assert.equal(new Set(['tool','mixed','declared','plain'].map(id=>rows[id].bucket)).size,4);
+  assert.equal(rows.tool.bucket,rows.mixed.bucket);
+  assert.equal(rows.tool.bucket,rows.chat.bucket);
+  assert.equal(rows.declared.bucket,rows.plain.bucket);
+  assert.notEqual(rows.tool.bucket,rows.plain.bucket);
   assert.ok(!JSON.stringify(getLogDb().prepare('SELECT * FROM model_observations').all()).includes('private-args'));
 });
 

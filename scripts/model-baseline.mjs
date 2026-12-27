@@ -5,13 +5,16 @@ import { day, read, requiredDays, requiredSamples } from './model-window.mjs';
 export function baselineStatuses(samples, lookup) {
   const buckets = new Map();
   for (const {bucket,group,key,session,time,x} of samples) {
+    if (!group.model) continue;
     let b = buckets.get(bucket);
     if (!b) {
       const base = JSON.parse(lookup?.get(bucket)?.stats ?? 'null');
-      b = {bucket,group,base,keys:new Set(),sessions:new Set(),dates:new Set(),n:0};
+      const {model,effort,task}=group;
+      b = {bucket,group:{model,effort,task:String(task??'text').endsWith('tool')?'tool':'text'},base,paths:new Set(),sessions:new Set(),dates:new Set(),n:0};
       buckets.set(bucket,b);
     }
-    if (key) b.keys.add(key);
+    const {account,node,route,protocol,channel}=group;
+    b.paths.add(JSON.stringify({account,node,route,protocol,channel,keys:key}));
     if (!x || b.base) continue;
     b.n++;
     if (session) b.sessions.add(session);
@@ -28,7 +31,7 @@ export function baselineStatuses(samples, lookup) {
     const state = base ? 'ready' : samples ? 'cold_start' : 'insufficient_data';
     if (!base && !missing.length) missing.push('采集量已达标，尚未按完整日期结算冻结');
     const progress = Math.floor(100*Math.min(1,samples/requiredSamples,days/requiredDays));
-    return {bucket,group,keys:[...b.keys],samples,sessions,days,dates,requiredSamples,requiredDays,
+    return {bucket,group,paths:[...b.paths].map(p=>JSON.parse(p)),samples,sessions,days,dates,requiredSamples,requiredDays,
       progress,state,missing,cutoff:base?.cutoff};
   }).sort((a,b)=>b.samples-a.samples || a.bucket.localeCompare(b.bucket));
 }
