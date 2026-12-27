@@ -36,27 +36,40 @@ export function ModelWindows(){
   function load(filters:string,page:number,baselinePage=0){setError(false);setData(undefined);setQuery({filters,page,baselinePage});}
   const visible=data && ['identity','drift'].includes(data.mode);
   return <div className="grid min-w-0 gap-4">
-    <Card><CardHeader><CardTitle>模型观测</CardTitle><CardDescription>{error?'加载失败，请重试':data?modes[data.mode]:'正在读取窗口…'}{data?.reason && data.mode==='identity' && ` · 无法判断：${data.reason}`}</CardDescription></CardHeader>
-      <CardContent><form className="grid grid-cols-2 gap-2 lg:grid-cols-7" onSubmit={e=>{e.preventDefault();load(new URLSearchParams(new FormData(e.currentTarget) as unknown as Record<string,string>).toString(),0);}}>
-        <select aria-label="时间范围" name="days" defaultValue="7" className="rounded-md border bg-background px-2 text-sm">{[1,7,30,90].map(n=><option key={n} value={n}>近 {n} 天</option>)}</select>
-        {Object.entries({model:'转发模型',account:'账号标识',node:'节点标识',keys:'Key 标识',effort:'推理档位',route:'路径',protocol:'协议',channel:'渠道标识'}).map(([name,label])=><Input key={name} name={name} aria-label={label} placeholder={label} maxLength={128}/>)}
+    <Card><CardHeader className="pb-3"><CardTitle className="flex flex-wrap items-center gap-2">模型观测{data?.baseline && <Badge variant="outline">{data.baselineTotal} 个模型</Badge>}</CardTitle><CardDescription>{error?'加载失败，请重试':data?modes[data.mode]:'正在读取窗口…'}{data?.reason && data.mode==='identity' && ` · 无法判断：${data.reason}`}</CardDescription></CardHeader>
+      <CardContent><form className="grid grid-cols-2 items-end gap-3 text-xs font-medium md:grid-cols-5" onSubmit={e=>{e.preventDefault();load(new URLSearchParams(new FormData(e.currentTarget) as unknown as Record<string,string>).toString(),0);}}>
+        <label className="grid gap-1.5">窗口时间<select aria-label="时间范围" name="days" defaultValue="7" className="h-9 rounded-md border bg-background px-2 text-sm">{[1,7,30,90].map(n=><option key={n} value={n}>近 {n} 天</option>)}</select></label>
+        {Object.entries({model:'转发模型',account:'账号标识',node:'节点标识',keys:'Key 标识',effort:'推理档位',route:'路径',protocol:'协议',channel:'渠道标识'}).map(([name,label])=><label key={name} className="grid min-w-0 gap-1.5">{label}<Input name={name} aria-label={label} placeholder="不限" maxLength={128}/></label>)}
         <Button type="submit">查询</Button></form>
         {visible && <p className="mt-3 text-xs text-muted-foreground">每 50 条有效样本一个窗口，按 UTC 每两小时结算，预留 5 分钟接收迟到数据。筛选 Key 只定位包含它的分组和窗口。参考相似度不能证明执行模型。</p>}
       </CardContent></Card>
-    {data?.baseline && <Card className="min-w-0"><CardHeader><CardTitle>基线建立进度 · {data.baselineTotal} 个模型</CardTitle>
+    {data?.baseline && <Card className="min-w-0"><CardHeader className="pb-3"><CardTitle>基线建立进度</CardTitle>
       <CardDescription>展开模型查看各推理档位的文本和工具基线。每条基线需 200 条有效样本，覆盖至少 3 个 UTC 日期。</CardDescription>
       <CardDescription>近 7 天含今天，时间筛选仅影响窗口。辅助筛选只定位基线，不改变共享样本数。{data.mode==='collect'?'仅采集模式不冻结基线。':'已就绪基线展示冻结时的数据。'}</CardDescription></CardHeader>
       <CardContent className="grid gap-3">
         {!data.baseline.length && <p className="text-sm text-muted-foreground">暂无匹配的观测数据，无法判断基线进度。</p>}
-        {data.baseline.map(({model,tracks})=><details key={model} className="min-w-0 rounded-lg border p-3 text-sm">
-          <summary className="cursor-pointer break-all font-medium">{model}<span className="ml-3 inline-flex flex-wrap gap-x-4 font-normal text-muted-foreground tabular-nums">有效样本 {tracks.reduce((n,b)=>n+b.samples,0)} · 已就绪 {tracks.filter(b=>b.state==='ready').length}/{tracks.length} · 最高进度 {Math.max(...tracks.map(b=>b.progress))}%</span></summary>
-          {tracks.map(({group:g,...b})=><section key={b.bucket} className="mt-3 border-t pt-3">
-          <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">{g.effort??'未指定档位'} · {g.task==='tool'?'工具':'文本'}</span><Badge variant={b.state==='ready'?'default':'secondary'}>{baselineStates[b.state]}</Badge></div>
-          <div className="mt-3 flex flex-wrap justify-between gap-2 tabular-nums"><span>有效样本 {b.samples} / {b.requiredSamples}</span><span>有效会话 {b.sessions??'未知'}</span><span>覆盖 {b.days} / {b.requiredDays} 天</span><strong>采集进度 {b.progress}%</strong></div>
-          <div role="progressbar" aria-label="基线采集进度" aria-valuenow={b.progress} className="my-2 h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary" style={{width:`${b.progress}%`}} /></div>
-          <p className="text-xs text-muted-foreground">覆盖日期：{b.dates?.map(d=>new Date(d*86400000).toISOString().slice(0,10)).join('、') || (b.days?'未知':'暂无')}</p>
-          <p className="mt-1 text-xs">{b.cutoff?`基线已冻结 · 截止 ${date(b.cutoff)}`:b.progress===100?b.missing.join('；'):`数据不足：${b.missing.join('；')}`}</p>
-        </section>)}</details>)}
+        {data.baseline.map(({model,tracks})=>{
+          const ready=tracks.filter(b=>b.state==='ready').length;
+          const maxProgress=Math.max(...tracks.map(b=>b.progress));
+          return <details key={model} className="group min-w-0 rounded-lg border bg-card p-3 text-sm shadow-sm">
+          <summary className="flex cursor-pointer list-none items-start gap-3 font-medium [&::-webkit-details-marker]:hidden">
+            <span className="text-muted-foreground transition-transform group-open:rotate-90" aria-hidden="true">›</span>
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <span className="break-all">{model}</span>
+                <span className="font-normal text-foreground tabular-nums">有效样本 {tracks.reduce((n,b)=>n+b.samples,0)} · 已就绪 {ready}/{tracks.length} 条基线</span>
+              </span>
+              <span className="mt-2 block h-1.5 overflow-hidden rounded-full bg-muted"><span className="block h-full rounded-full bg-primary" style={{width:`${maxProgress}%`}} /></span>
+              <span className="mt-1 block text-xs font-normal text-muted-foreground">单条基线最高进度 {maxProgress}%</span>
+            </span>
+          </summary>
+          <div className="mt-3 grid gap-2 border-t pt-3">{tracks.map(({group:g,...b})=><section key={b.bucket} className="rounded-md bg-muted/30 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">{g.effort??'未指定档位'} · {g.task==='tool'?'工具请求':'文本请求'}</span><Badge variant={b.state==='ready'?'default':'secondary'}>{baselineStates[b.state]}</Badge></div>
+          <div className="mt-3 grid grid-cols-2 gap-2 text-xs tabular-nums text-muted-foreground sm:grid-cols-4"><span>有效样本 <strong className="text-foreground">{b.samples}/{b.requiredSamples}</strong></span><span>有效会话 <strong className="text-foreground">{b.sessions??'未知'}</strong></span><span>覆盖日期 <strong className="text-foreground">{b.days}/{b.requiredDays}</strong></span><strong className="text-foreground sm:text-right">{b.progress}%</strong></div>
+          <div role="progressbar" aria-label="基线采集进度" aria-valuenow={b.progress} className="my-2 h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-all" style={{width:`${b.progress}%`}} /></div>
+          <p className="text-xs text-muted-foreground">{b.cutoff?`基线已冻结 · 截止 ${date(b.cutoff)}`:b.missing.join('；')}</p>
+          {!!b.dates?.length && <p className="mt-1 text-xs text-muted-foreground">覆盖日期（UTC）：{b.dates.map(d=>new Date(d*86400000).toISOString().slice(0,10)).join('、')}</p>}
+        </section>)}</div></details>})}
         {(query.baselinePage>0 || data.baselineTotal>6) && <div className="flex items-center justify-end gap-2 text-sm"><Button variant="outline" disabled={!query.baselinePage} onClick={()=>load(query.filters,query.page,query.baselinePage-1)}>上一组</Button>{query.baselinePage+1} / {Math.ceil(data.baselineTotal/6)}<Button variant="outline" disabled={(query.baselinePage+1)*6>=data.baselineTotal} onClick={()=>load(query.filters,query.page,query.baselinePage+1)}>下一组</Button></div>}
       </CardContent></Card>}
     {visible && !data.rows.length && <p className="p-6 text-center text-sm text-muted-foreground">没有符合条件的已结算窗口</p>}
