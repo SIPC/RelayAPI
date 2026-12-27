@@ -61,17 +61,18 @@ export function ModelWindows(){
     {visible && !data.rows.length && <p className="p-6 text-center text-sm text-muted-foreground">没有符合条件的已结算窗口</p>}
     {data?.rows.map(w=>{
       const g=w.group,r=w.reference,accepted=Object.values(r.counts).reduce((a,b)=>a+b,0);
+      const first=g.task.endsWith('tool')?'首个工具参数':'首字';
       return <Card key={`${w.id}:${w.slot}`} className="min-w-0 break-words">
         <CardHeader><CardTitle className="flex flex-wrap items-center gap-2"><span className="break-all">{g.model??'模型缺失'}</span><Badge variant="secondary">{states[w.state]}</Badge>{w.active && w.active!==w.state && <Badge variant="outline">未恢复：{states[w.active]}</Badge>}</CardTitle>
           <CardDescription>{date(w.start)} 至 {date(w.end)} · 账号 {g.account.slice(0,10)} · 节点 {g.node.slice(0,10)} · {g.route} · {g.protocol} · {g.task} · {g.effort??'未指定推理档位'}</CardDescription></CardHeader>
         <CardContent className="grid gap-4 text-sm md:grid-cols-[1fr_1.5fr_1.2fr]">
           <section><h3 className="mb-2 font-medium">上游声明</h3><p>可见 {w.observed-(w.declarations.missing??0)}/{w.observed} · 冲突 {w.declarations.conflict??0}</p><p>一致 {w.declarations.match??0} · 不同 {w.declarations.mismatch??0}</p><p className="text-muted-foreground">有效 {w.eligible}/{w.observed} · 可评分 {w.scored}</p><p className="text-muted-foreground">已知会话 {w.sessions} · 最大占比 {pct(w.maxShare)}</p></section>
-          <section><h3 className="mb-2 font-medium">行为变化</h3>{w.groups.map((m,i)=><p key={i} className="tabular-nums">{['首字','节奏','推理与输出'][i]} · {m?`${metrics[m.name]} ${m.base.toFixed(2)} → ${m.value.toFixed(2)} (z ${m.z.toFixed(1)})`:'无法评分'}</p>)}<p className="text-muted-foreground">{w.control} · 合包 {pct(w.merged)}</p><p className="text-muted-foreground">{w.cutoff?`最早基线截止 ${date(w.cutoff)}`:'基线需跨 3 天且至少 200 条'}</p></section>
+          <section><h3 className="mb-2 font-medium">行为变化</h3>{w.groups.map((m,i)=><p key={i} className="tabular-nums">{[first,'节奏','推理与输出'][i]} · {m?`${m.name==='ttft'?first+' ms':metrics[m.name]} ${m.base.toFixed(2)} → ${m.value.toFixed(2)} (z ${m.z.toFixed(1)})`:'无法评分'}</p>)}<p className="text-muted-foreground">{w.control} · 合包 {pct(w.merged)}</p><p className="text-muted-foreground">{w.cutoff?`最早基线截止 ${date(w.cutoff)}`:'基线需跨 3 天且至少 200 条'}</p></section>
           <section><h3 className="mb-2 font-medium">参考匹配</h3>{!accepted && <p>无法判断：{r.reason??(w.eligible?'样本均被拒识':'没有有效样本')}</p>}
           {Object.entries(r.counts).map(([label,n])=><p key={label}>更接近 {label} 参考组：{n}/{w.eligible}（{pct(n/w.eligible)}）</p>)}
           {r.source && <p className="text-muted-foreground">来源 {r.source} · 拒识 {w.eligible?pct(1-accepted/w.eligible):'无样本'}</p>}
           {Object.entries(r.reasons).map(([k,n])=><p key={k}>{k} · {n}</p>)}</section>
-          {!!w.attempts.length && <details className="min-w-0 border-t pt-3 md:col-span-3"><summary className="cursor-pointer">查看脱敏尝试（{w.attempts.length}）</summary><div className="mt-2 max-h-56 overflow-auto font-mono text-xs">{w.attempts.map(([id,n,key,t,ms,share])=><p key={`${id}:${n}`} className="py-1">{date(t)} · {id.slice(-10)} #{n} · Key {key?.slice(0,10)??'未知'} · 首字 {ms.toFixed(1)} ms · 推理占比 {pct(share)}</p>)}</div></details>}
+          {!!w.attempts.length && <details className="min-w-0 border-t pt-3 md:col-span-3"><summary className="cursor-pointer">查看脱敏尝试（{w.attempts.length}）</summary><div className="mt-2 max-h-56 overflow-auto font-mono text-xs">{w.attempts.map(([id,n,key,t,ms,share])=><p key={`${id}:${n}`} className="py-1">{date(t)} · {id.slice(-10)} #{n} · Key {key?.slice(0,10)??'未知'} · {first} {ms.toFixed(1)} ms · 推理占比 {pct(share)}</p>)}</div></details>}
         </CardContent></Card>;
     })}
     {visible && (query.page>0 || data.more) && <div className="flex justify-end gap-2">{[-1,1].map(d=><Button variant="outline" key={d} disabled={d<0?!query.page:!data.more} onClick={()=>load(query.filters,query.page+d,query.baselinePage)}>{d<0?'上一页':'下一页'}</Button>)}</div>}

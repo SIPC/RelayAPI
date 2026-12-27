@@ -384,6 +384,46 @@ test("default collection needs neither observation variable; explicit off suppre
   assert.equal(calls.length, 2);
 });
 
+test("tool baselines use distinct argument reads, never text or terminal timing", async t => {
+  const { ModelTrace } = await import('../src/server/http/modelTrace.ts');
+  const { observations } = await import('../src/server/repositories/observationQueue.ts');
+  const { read } = await import('../scripts/model-window.mjs');
+  const start = Date.now();
+  for (const id of ['tool','mixed','chat','short','merged','failed','declared','plain']) {
+    let now = 0;
+    const protocol = id === 'chat' ? 'chat_sse' : 'responses_sse';
+    const trace = new ModelTrace({model:'demo',tools:id==='plain'||id==='tool'?[]:[{}]}, 'demo','key',
+      {account:'test',channel:'test',route:'direct',protocol}, id,1,()=>now);
+    if (['mixed','declared','plain'].includes(id)) {
+      for (let i=0;i<32;i++) {
+        now+=20; trace.readChunk(); trace.observe({type:'response.output_text.delta',delta:'test'});
+      }
+    }
+    if (!['declared','plain'].includes(id)) {
+      for (const offset of [0,80,160,id==='short'?249:250]) {
+        now=700+offset;
+        if (id!=='merged'||!offset) trace.readChunk();
+        trace.observe(id==='chat'?{choices:[{delta:{tool_calls:[{function:{arguments:'private-args'}}]}}]}:
+          {type:'response.function_call_arguments.delta',delta:'private-args'});
+      }
+    }
+    now=2000; trace.readChunk(); trace.observe({type:id==='failed'?'response.failed':'response.completed'});
+    trace.finish('success');
+  }
+  observations.flush();
+  await t.waitFor(()=>assert.equal(observations.pending.length,0));
+  const rows=Object.fromEntries(Array.from(read(getLogDb(),start,start+5000),s=>[s.request,s]));
+  for (const id of ['tool','mixed','chat']) {
+    assert.equal(rows[id].x[0],700);
+    assert.equal(rows[id].x[5],null);
+  }
+  for (const id of ['merged','short','failed']) assert.equal(rows[id].x,null);
+  assert.equal(rows.declared.x[0],20);
+  assert.equal(rows.plain.x[0],20);
+  assert.equal(new Set(['tool','mixed','declared','plain'].map(id=>rows[id].bucket)).size,4);
+  assert.ok(!JSON.stringify(getLogDb().prepare('SELECT * FROM model_observations').all()).includes('private-args'));
+});
+
 test("passive collection preserves OpenAI wire bytes and joins only observed attempts to logs", async t => {
   const { observations } = await import("../src/server/repositories/observationQueue.ts");
   const { getRequestLogDetail } = await import("../src/server/repositories/logs.ts");

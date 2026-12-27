@@ -85,6 +85,7 @@ export class ModelTrace {
   private readonly last = new Map<string, string>();
   readonly flags = new Set<string>();
   private readonly reads = new Gaps();
+  private toolGaps?: Gaps;
   private status: number | null = null;
   private safety: string | null = null;
   private requestRef: string | null = null;
@@ -99,6 +100,9 @@ export class ModelTrace {
   private firstBytes = 0;
   private bytes = 0;
   private readAt = 0;
+  private toolReads = 0;
+  private lastToolRead = 0;
+  private lastTool = 0;
   private readId = 0;
   private lastTextRead = 0;
   private textReads = 0;
@@ -241,9 +245,16 @@ export class ModelTrace {
         this.summaryEvents++;
         this.firstSummary ??= t;
       } else this.metadataEvents++;
-      if ((type === "response.function_call_arguments.delta" && event.delta) || delta?.tool_calls?.some((c: Value) => obj(c?.function)?.arguments)) {
+      if (this.readId && (((type === "response.function_call_arguments.delta" || type === "response.custom_tool_call_input.delta") && event.delta) ||
+        delta?.tool_calls?.some((c: Value) => obj(c?.function)?.arguments))) {
         this.toolEvents++;
         this.firstTool ??= t;
+        if (this.lastToolRead !== this.readId) {
+          if (this.toolReads) (this.toolGaps ??= new Gaps()).add(t - this.lastTool);
+          this.toolReads++;
+          this.lastToolRead = this.readId;
+          this.lastTool = t;
+        }
       }
       if (delta?.tool_calls || /_call$/.test(model(obj(event.item)?.type) ?? "") || this.toolEvents) this.flags.add("tool_output");
       const usage = obj(response?.usage ?? event.usage);
@@ -289,11 +300,16 @@ export class ModelTrace {
       const uncached = input !== null && cached !== null && cached <= input ? input - cached : null;
       const share = output && reasoning !== null && reasoning <= output ? reasoning / output : null;
       if (uncached === null || share === null) this.flags.add("partial_usage");
+      const task = m.dimensions.task_class;
+      const toolFlow = this.flags.has("tool_output");
       const span = this.firstText !== null && this.lastText !== null ? this.lastText - this.firstText : null;
-      const eligible = terminal === "completed" && m.protocol.endsWith("_sse") && m.dimensions.task_class === "text" &&
-        this.textEvents >= 32 && this.textReads >= 16 && span !== null && span >= 500 &&
-        !["tool_output","multi_output","parse_error","backpressure"].some(flag => this.flags.has(flag));
-      // v2: encode times as microseconds. Rates and ratios are derived on read.
+      const toolSpan = this.firstTool === null ? null : this.lastTool - this.firstTool;
+      const enoughActivity = toolFlow
+        ? this.toolReads >= 4 && toolSpan !== null && toolSpan >= 250
+        : (task === "text" || task === "tools") && this.textEvents >= 32 && this.textReads >= 16 && span !== null && span >= 500;
+      const eligible = terminal === "completed" && m.protocol.endsWith("_sse") &&
+        enoughActivity && !["multi_output","parse_error","backpressure"].some(flag => this.flags.has(flag));
+      // Keep text fields unchanged. Tool timing is measured only on argument-bearing reads.
       const us = (n:number|null) => n === null ? null : Math.round(n * 1000);
       // Events in the same read share its timestamp. Only those extra zero gaps differ.
       const merged = this.textEvents - this.textReads;
@@ -301,12 +317,14 @@ export class ModelTrace {
       const features = [eligible,us(this.firstByte),us(this.header),us(this.firstEvent),us(this.terminalMs ?? this.now()),
         us(this.firstTool),us(this.firstSummary),this.bytes,this.firstBytes,merged ? this.reads.stats(merged) : readStats,readStats,
         this.toolEvents,this.summaryEvents,this.metadataEvents];
+      if (toolFlow) features.push(this.toolReads,us(toolSpan),this.toolGaps?.stats() ?? null);
       const d = m.dimensions;
-      const dimensions = [d.key_ref,this.status,this.requestRef,d.session_ref,d.route_class,d.service_tier,d.task_class,
+      const taskClass = toolFlow ? `${task}:${this.textEvents ? 'text+tool' : 'tool'}` : task;
+      const dimensions = [d.key_ref,this.status,this.requestRef,d.session_ref,d.route_class,d.service_tier,taskClass,
         d.tool_count_bin,d.parser_version,this.safety,this.responseRef,this.readId ? "read" : "parser"];
       observations.enqueue([this.id,this.attempt,this.started,m.account,m.node,m.channel,m.protocol,m.requested,m.forwarded,state,
         this.changes,m.effort,terminal,...this.usage,this.firstText,this.textEvents,this.textReads,span,
-        dimensions,features,[...this.flags],2], 1536 + this.changes.length * 320);
+        dimensions,features,[...this.flags],toolFlow || task === "tools" ? 3 : 2], 1536 + this.changes.length * 320);
     } catch { this.disable(); }
   }
 }

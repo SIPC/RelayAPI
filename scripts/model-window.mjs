@@ -3,7 +3,7 @@ import { fields, transform, classify, digest } from './model-reference.mjs';
 export const day=86400000, period=7200000;
 export const lag=300000, requiredSamples=200, requiredDays=3;
 export function* read(db,start,end) {
-  const query=db.prepare(`SELECT * FROM model_observations WHERE received_ms>=? AND received_ms<? AND feature_version=2`);
+  const query=db.prepare(`SELECT * FROM model_observations WHERE received_ms>=? AND received_ms<? AND feature_version IN (2,3)`);
   for (const row of query.iterate(start,end+lag)) {
     const s=sample(row);
     if (s.time>=start && s.time<end && row.received_ms<=s.time+lag) yield s;
@@ -19,12 +19,16 @@ export function sample(r) {
   const scope=JSON.stringify([node,route,protocol,effort,task,version,tier,tools,bin(r.input_tokens,[8000,32000,128000,272000]),bin(ratio,[.5,.9,.99]),bin(r.output_tokens,[128,512,2048])]);
   const id=digest(JSON.stringify(group)), bucket=digest(id+scope);
   const time=r.started_ms+Math.round(f[4]/1000);
-  const read=f[10], out=r.output_tokens, reasoning=r.reasoning_tokens<=out?r.reasoning_tokens:null;
-  const eligible=!!(f[0] && account!=='unknown' && model && r.terminal==='completed' && r.ttft_ms!=null && read && r.text_span_ms>=500 && r.text_reads>=16 && r.text_events>=32);
-  const x=eligible?[r.ttft_ms, f[1]==null?null:Math.max(0,r.ttft_ms-f[1]/1000),read[0],read[1],read[2]/(r.text_reads-1),
-    (f[7]-f[8])*1000/r.text_span_ms,out && reasoning!=null?reasoning/out:null,reasoning,out]:null;
+  const tool=version===3 && task.endsWith('tool');
+  const read=tool?f[16]:f[10], out=r.output_tokens, reasoning=r.reasoning_tokens<=out?r.reasoning_tokens:null;
+  const reads=tool?f[14]:r.text_reads, events=tool?f[11]:r.text_events;
+  const first=tool && f[5]!=null?f[5]/1000:r.ttft_ms;
+  const eligible=!!(f[0] && account!=='unknown' && model && r.terminal==='completed' && first!=null && read &&
+    (tool ? f[5]!=null && reads>=4 && events>=reads && f[15]>=250000 : reads>=16 && events>=32 && r.text_span_ms>=500));
+  const x=eligible?[first, f[1]==null?null:Math.max(0,first-f[1]/1000),read[0],read[1],read[2]/(reads-1),
+    tool?null:(f[7]-f[8])*1000/r.text_span_ms,out && reasoning!=null?reasoning/out:null,reasoning,out]:null;
   return {id,bucket,group,key,session,scope,time,x,request:r.request_id,attempt:r.attempt_no,state:r.declaration_state,
-    merged:r.text_events>1?(r.text_events-r.text_reads)/(r.text_events-1):null};
+    merged:events>1?(events-reads)/(events-1):null};
 }
 function median(a) {
   const v=a.filter(Number.isFinite).sort((a,b)=>a-b);
