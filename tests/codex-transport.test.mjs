@@ -79,15 +79,47 @@ after(async () => {
   getMainDb().close(); getLogDb().close();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
-function fixture(metadata = {}) {
+function fixture(metadata = {}, planType = "plus") {
   const id = randomUUID();
-  upsertCodexCredential({ id, email: "transport@example.invalid", accountId: "account-synthetic", planType: "plus",
+  upsertCodexCredential({ id, email: "transport@example.invalid", accountId: "account-synthetic", planType,
     tokens: { access_token: "token-synthetic", expired: "2099-01-01T00:00:00Z" }, metadata });
   return createChannel({ provider: "codex", credentialId: id, baseUrl, modelAllowlist: ["gpt-5.4"] });
 }
 const payload = { model: "gpt-5.4", input: [{ role: "user", content: "synthetic" }] };
 const send = (channel, options = {}, body = payload, endpoint = "/responses") => codexFetch(endpoint, body, {
   channel, stream: true, sourceHeaders: new Headers(), ...options,
+});
+
+test("Pro 5x aliases enable Fast, persist the switch, and forward priority", async () => {
+  for (const planType of ["prolite", "pro-lite", "pro_lite"]) {
+    const channel = fixture({}, planType);
+    const saved = patchCodexCredentialRouting(channel.credentialId, { fastEnabled: true });
+    assert.equal(saved.fastEnabled, true);
+    const exported = await exportCodexCredential(channel.credentialId);
+    assert.equal(exported.fast_enabled, true);
+    const imported = importCodexCredentialFromJson({ ...exported, id: randomUUID(), plan_type: planType });
+    assert.equal(imported.fastEnabled, true);
+    const importedByType = importCodexCredentialFromJson({ ...exported, id: randomUUID(), plan_type: undefined, planType: undefined, type: planType });
+    assert.equal(importedByType.planType, planType);
+    await (await send(channel)).response.text();
+    assert.equal(calls.at(-1).payload.service_tier, "priority");
+    patchCodexCredentialRouting(channel.credentialId, { fastEnabled: false });
+    await (await send(channel)).response.text();
+    assert.equal(calls.at(-1).payload.service_tier, undefined);
+  }
+  const named = importCodexCredentialFromJson({ type: "codex", name: "pro-lite-demo", access_token: "synthetic", id: randomUUID() });
+  assert.equal(named.planType, "prolite");
+  assert.equal(named.fastEnabled, false);
+  const pro = fixture({}, "pro");
+  patchCodexCredentialRouting(pro.credentialId, { fastEnabled: true });
+  await (await send(pro)).response.text();
+  assert.equal(calls.at(-1).payload.service_tier, "priority");
+  const plus = fixture({ fast_service_tier: true }, "plus");
+  await (await send(plus)).response.text();
+  assert.equal(calls.at(-1).payload.service_tier, undefined);
+  assert.throws(() => patchCodexCredentialRouting(plus.credentialId, { fastEnabled: true }), /Fast service tier/);
+  const plusExport = await exportCodexCredential(plus.credentialId);
+  assert.throws(() => importCodexCredentialFromJson({ ...plusExport, id: randomUUID(), fast_enabled: true }), /Fast service tier/);
 });
 
 test("HTTP-to-WebSocket opt-in is independent of native WS and keeps compact/images on HTTP", async () => {

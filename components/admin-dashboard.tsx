@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { isFastServiceTierPlan } from "@/src/shared/codexPlan";
 import { Line, LineChart } from "recharts";
 import { toast } from "sonner";
 import {
@@ -4968,7 +4969,7 @@ function CredentialRoutingControls({
   const [weight, setWeight] = React.useState(credential.weight.toString());
   const [saving, setSaving] = React.useState(false);
 
-  const fastAvailable = isFastCredentialPlan(credential.planType);
+  const fastAvailable = isFastServiceTierPlan(credential.planType);
 
   async function saveRouting(patch: {
     enabled?: boolean;
@@ -5009,10 +5010,11 @@ function CredentialRoutingControls({
           <div>
             <div className="font-medium">Fast</div>
             <div className="text-xs text-muted-foreground">
-              Pro / Pro 20x 可用
+              Pro 5x / 20x 可用
             </div>
           </div>
           <Switch
+            aria-label="Fast"
             checked={credential.fastEnabled && fastAvailable}
             disabled={disabled || saving || !fastAvailable}
             size="sm"
@@ -9286,16 +9288,6 @@ function codexPlanLabel(planType: string) {
 
 function usageHealthScore(health: RoutableCredentialRecord["usageHealth"]) {
   return clamp(health?.score ?? 100, 0, 100);
-}
-
-function isFastCredentialPlan(planType: string) {
-  const normalized = planType
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, "");
-  return (
-    normalized === "pro" || normalized === "pro20" || normalized === "pro20x"
-  );
 }
 
 function codexPlanRank(planType: string) {

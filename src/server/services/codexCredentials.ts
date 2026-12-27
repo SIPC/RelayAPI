@@ -1,5 +1,6 @@
 import "server-only";
 
+import { isFastServiceTierPlan } from "@/src/shared/codexPlan";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -280,15 +281,7 @@ export function patchCodexCredentialRouting(
   if (input.useSiwc === true && !existing.tokens.siwc?.access_token) {
     throw new HttpError(400, "siwc_credentials_missing", "Bind SIWC before enabling it");
   }
-  const fastEnabled =
-    input.fastEnabled !== undefined ? Boolean(input.fastEnabled) : undefined;
-  if (fastEnabled && !isFastServiceTierPlan(existing.planType)) {
-    throw new HttpError(
-      400,
-      "fast_service_tier_not_available",
-      "Fast service tier is only available for Pro / Pro 20x credentials",
-    );
-  }
+  const fastEnabled = validateFastSetting(existing.planType, input.fastEnabled);
   const upstreamTransport = Object.hasOwn(input, "upstreamTransport")
     ? normalizeCodexUpstreamTransport(input.upstreamTransport)
     : undefined;
@@ -474,6 +467,7 @@ export function importCodexCredentialFromJson(
     stringValue(parsed.plan_type) ||
     stringValue(parsed.planType) ||
     stringValue(auth?.chatgpt_plan_type) ||
+    (type === "codex" ? planTypeFromCredentialName(stringValue(parsed.name)) : "") ||
     planTypeFromImportedType(type) ||
     planTypeFromCredentialName(stringValue(parsed.name));
   const id =
@@ -484,7 +478,8 @@ export function importCodexCredentialFromJson(
     : undefined;
   const enabled = booleanValue(parsed.enabled);
   const disabled = booleanValue(parsed.disabled);
-  const fastEnabled = booleanValue(parsed.fast_enabled ?? parsed.fastEnabled);
+  const metadata = objectValue(parsed.metadata);
+  const fastEnabled = validateFastSetting(planType, parsed.fast_enabled ?? parsed.fastEnabled ?? metadata?.fast_service_tier);
   const upstreamTransport =
     parsed.upstream_transport ?? parsed.upstreamTransport;
   const httpToWebsockets = booleanValue(parsed.http_to_websockets ?? parsed.httpToWebsockets);
@@ -496,8 +491,6 @@ export function importCodexCredentialFromJson(
     : Object.hasOwn(parsed, "userAgent")
       ? normalizeCodexUserAgentInput(parsed.userAgent)
       : undefined;
-  const metadata = objectValue(parsed.metadata);
-
   const saved = upsertCodexCredential({
     id,
     email,
@@ -945,13 +938,15 @@ async function importLegacyCredentialsOnce() {
         if (getCodexCredentialWithTokens(id)) {
           continue;
         }
+        const planType = stringValue(parsed.plan_type) || stringValue(parsed.planType);
         const saved = upsertCodexCredential({
           id,
           email: stringValue(parsed.email),
           accountId: stringValue(parsed.account_id),
-          planType: stringValue(parsed.plan_type),
+          planType,
           tokens,
           metadata: { imported_from: filePath, use_siwc: booleanValue(parsed.use_siwc) ?? false,
+            fast_service_tier: booleanValue(parsed.fast_enabled ?? parsed.fastEnabled) === true && isFastServiceTierPlan(planType),
             ...(tokens.siwc ? { siwc_connected: true, siwc_expires_at: tokens.siwc.expires_at } : {}) },
         });
         void saved;
@@ -1171,6 +1166,15 @@ function stringValue(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function validateFastSetting(plan: string, value: unknown) {
+  if (value === undefined) return undefined;
+  const enabled = booleanValue(value);
+  if (enabled && !isFastServiceTierPlan(plan)) {
+    throw new HttpError(400, "fast_service_tier_not_available", "Fast service tier is only available for Pro 5x / Pro 20x credentials");
+  }
+  return enabled;
+}
+
 function booleanValue(value: unknown) {
   if (typeof value === "boolean") {
     return value;
@@ -1267,7 +1271,7 @@ function isoStringFromUnixSeconds(value: unknown) {
 function planTypeFromImportedType(type: string) {
   const normalized = type.trim().toLowerCase();
   if (
-    ["free", "plus", "pro", "team", "enterprise", "codex"].includes(normalized)
+    ["free", "plus", "pro", "prolite", "pro-lite", "pro_lite", "team", "enterprise", "codex"].includes(normalized)
   ) {
     return normalized;
   }
@@ -1275,6 +1279,7 @@ function planTypeFromImportedType(type: string) {
 }
 
 function planTypeFromCredentialName(name: string) {
+  if (/^pro[-_]?lite(?:-|$)/i.test(name.trim())) return "prolite";
   const firstPart = name.split("-", 1)[0]?.trim().toLowerCase() || "";
   return planTypeFromImportedType(firstPart);
 }
@@ -1444,16 +1449,6 @@ function assertProxyEndpoint(input: {
       "Credential proxy host is required",
     );
   }
-}
-
-function isFastServiceTierPlan(planType: string) {
-  const normalized = planType
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, "");
-  return (
-    normalized === "pro" || normalized === "pro20" || normalized === "pro20x"
-  );
 }
 
 function objectValue(value: unknown) {

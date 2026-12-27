@@ -1,5 +1,6 @@
 import "server-only";
 
+import { isFastServiceTierPlan } from "@/src/shared/codexPlan";
 import { withAccountQuotaHeaders } from "@/src/server/http/accountQuota";
 import { startAttempt, type ModelTrace } from "@/src/server/http/modelTrace";
 import { HttpError } from "@/src/server/http/errors";
@@ -1319,16 +1320,6 @@ function shouldUsePriorityServiceTier(credential: {
 }) {
   return Boolean(
     credential.fastEnabled && isFastServiceTierPlan(credential.planType || ""),
-  );
-}
-
-function isFastServiceTierPlan(planType: string) {
-  const normalized = planType
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, "");
-  return (
-    normalized === "pro" || normalized === "pro20" || normalized === "pro20x"
   );
 }
 
