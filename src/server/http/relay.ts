@@ -79,9 +79,11 @@ import {
   listChannelRecords,
   apiChannelModel,
   apiKeyAllowsApiModel,
+  inspectCodexPool,
 } from "@/src/server/services/channels";
 import { listPublicCodexCredentials } from "@/src/server/services/codexCredentials";
 import { listAntigravityCredentials } from "@/src/server/repositories/antigravityCredentials";
+import { codexErrorObject, codexErrorStatus, codexOverloadBody, codexRetryAfterMs, rewriteCodexRetryAfter } from "@/src/server/codex/overload";
 
 import { maybeAutoPruneRequestLogs } from "@/src/server/services/logRetention";
 import { getFullRequestLoggingSetting } from "@/src/server/services/settings";
@@ -264,6 +266,7 @@ export async function handleOpenAIResponses(request: Request) {
       stream: true,
       sourceHeaders: request.headers,
       caller: apiKey.id,
+      signal: request.signal,
       channel,
       promptCacheKey,
       timing,
@@ -284,6 +287,7 @@ export async function handleOpenAIResponses(request: Request) {
       recordChannelFailure(channel, {
         statusCode: result.response.status,
         message: result.text.slice(0, 500),
+        retryAfterMs: codexRetryAfterMs(result.response.headers, result.text),
       });
     }
     appendSuccessLog({
@@ -306,7 +310,12 @@ export async function handleOpenAIResponses(request: Request) {
       timing,
     });
     if (!result.response.ok) {
-      return upstreamErrorResponse(result.response.status, result.response.headers);
+      const reconciled = reconcileCodexError({ status: result.response.status, text: result.text,
+        headers: result.response.headers, channel, apiKey, model, request });
+      if (codexErrorObject(result.text).error?.code === "server_is_overloaded") {
+        return new Response(JSON.stringify(codexOverloadBody()), { status: 503, headers: reconciled.headers });
+      }
+      return upstreamErrorResponse(result.response.status, reconciled.headers);
     }
     return Response.json(raw, { status: result.response.status, headers: copyAccountQuotaHeaders(result.response.headers) });
   } catch (error) {
@@ -326,7 +335,7 @@ export async function handleOpenAIResponses(request: Request) {
       input,
       timing,
     );
-    const response = errorToResponse(error);
+    const response = codexPoolErrorResponse(error) ?? errorToResponse(error);
     if (error instanceof HttpError && error.code === "large_upload_busy") {
       response.headers.set("Retry-After", "15");
     }
@@ -465,6 +474,7 @@ async function handleImagesProxy(
     const result = await codexJson(imageRequest.upstreamPath, imageRequest.payload, {
       stream: false,
       sourceHeaders: request.headers,
+      signal: request.signal,
       channel,
       promptCacheKey: null,
       timing,
@@ -596,6 +606,7 @@ async function forwardImagesStream(input: {
     await codexFetch(input.imageRequest.upstreamPath, input.imageRequest.payload, {
       stream: true,
       sourceHeaders: input.request.headers,
+      signal: input.request.signal,
       channel: input.channel,
       promptCacheKey: null,
       timing: input.timing,
@@ -617,6 +628,7 @@ async function forwardImagesStream(input: {
     recordChannelFailure(input.channel, {
       statusCode: response.status,
       message: errorText.slice(0, 500) || response.statusText,
+      retryAfterMs: codexRetryAfterMs(response.headers, errorText),
     });
     appendSuccessLog({
       request: input.request,
@@ -776,6 +788,7 @@ export async function handleChatCompletions(request: Request) {
         await codexFetch("/responses", payload, {
           stream: true,
           sourceHeaders: request.headers,
+          signal: request.signal,
           channel,
           promptCacheKey,
           timing,
@@ -789,6 +802,7 @@ export async function handleChatCompletions(request: Request) {
         recordChannelFailure(channel, {
           statusCode: response.status,
           message: errorText.slice(0, 500) || response.statusText,
+          retryAfterMs: codexRetryAfterMs(response.headers, errorText),
         });
         appendSuccessLog({
           request,
@@ -811,7 +825,12 @@ export async function handleChatCompletions(request: Request) {
           upstreamBody: errorText,
           timing,
         });
-        return upstreamErrorResponse(response.status, response.headers);
+        const reconciled = reconcileCodexError({ status: response.status, text: errorText,
+          headers: response.headers, channel, apiKey, model, request });
+        if (codexErrorObject(errorText).error?.code === "server_is_overloaded") {
+          return new Response(JSON.stringify(codexOverloadBody()), { status: 503, headers: reconciled.headers });
+        }
+        return upstreamErrorResponse(response.status, reconciled.headers);
       }
       const headers = copyAccountQuotaHeaders(response.headers, new Headers({
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -892,6 +911,7 @@ export async function handleChatCompletions(request: Request) {
     const result = await codexJson("/responses", payload, {
       stream: true,
       sourceHeaders: request.headers,
+      signal: request.signal,
       channel,
       promptCacheKey,
       timing,
@@ -900,6 +920,7 @@ export async function handleChatCompletions(request: Request) {
       recordChannelFailure(channel, {
         statusCode: result.response.status,
         message: result.text.slice(0, 500),
+        retryAfterMs: codexRetryAfterMs(result.response.headers, result.text),
       });
       appendSuccessLog({
         request,
@@ -922,7 +943,12 @@ export async function handleChatCompletions(request: Request) {
         upstreamBody: result.text,
         timing,
       });
-      return upstreamErrorResponse(result.response.status, result.response.headers);
+      const reconciled = reconcileCodexError({ status: result.response.status, text: result.text,
+        headers: result.response.headers, channel, apiKey, model, request });
+      if (codexErrorObject(result.text).error?.code === "server_is_overloaded") {
+        return new Response(JSON.stringify(codexOverloadBody()), { status: 503, headers: reconciled.headers });
+      }
+      return upstreamErrorResponse(result.response.status, reconciled.headers);
     }
     const raw = timing.time(
       "parse_upstream_response",
@@ -975,7 +1001,7 @@ export async function handleChatCompletions(request: Request) {
       input,
       timing,
     );
-    return errorToResponse(error);
+    return codexPoolErrorResponse(error) ?? errorToResponse(error);
   }
 }
 
@@ -1610,7 +1636,8 @@ async function handleRawCodexProxy(
     timing.requestModel = rawPayload.model;
     timing.keyRef = apiKey.id;
     const selected = timing.time("select_channel", "选择通道", () =>
-      selectChannel({ model, apiKey: apiKey!, connection: payload.previous_response_id ? input.socket : undefined }),
+      selectChannel({ model, apiKey: apiKey!, connection: payload.previous_response_id ? input.socket : undefined,
+        codexRequest: { headers: request.headers, native: new URL(request.url).pathname.startsWith("/backend-api/codex/") } }),
     );
     channel = selected.channel;
     const native = new URL(request.url).pathname.startsWith("/backend-api/codex/");
@@ -1647,6 +1674,7 @@ async function handleRawCodexProxy(
       stream: false,
       sourceHeaders: request.headers,
       caller: apiKey.id,
+      signal: request.signal,
       native,
       channel,
       promptCacheKey,
@@ -1661,6 +1689,7 @@ async function handleRawCodexProxy(
       recordChannelFailure(channel, {
         statusCode: result.response.status,
         message: result.text.slice(0, 500),
+        retryAfterMs: codexRetryAfterMs(result.response.headers, result.text),
       });
     }
     appendSuccessLog({
@@ -1688,13 +1717,15 @@ async function handleRawCodexProxy(
       upstreamBody: result.text,
       timing,
     });
+    const reconciled = reconcileCodexError({ status: result.response.status, text: result.text,
+      headers: result.response.headers, channel, apiKey, model, request });
     if (!result.response.ok && !input.exposeUpstreamErrors) {
-      return upstreamErrorResponse(result.response.status, result.response.headers);
+      return upstreamErrorResponse(result.response.status, reconciled.headers);
     }
-    return new Response(result.text, {
+    return new Response(reconciled.text, {
       status: result.response.status,
       headers: withDefaultContentType(
-        copyUpstreamHeaders(result.response.headers),
+        copyUpstreamHeaders(reconciled.headers),
         "application/json; charset=utf-8",
       ),
     });
@@ -1715,8 +1746,33 @@ async function handleRawCodexProxy(
       rawPayload,
       timing,
     );
-    return errorToResponse(error);
+    return codexPoolErrorResponse(error) ?? errorToResponse(error);
   }
+}
+
+function codexPoolErrorResponse(error: unknown) {
+  if (!(error instanceof HttpError) || error.code !== "server_is_overloaded") return;
+  const retryAfter = (error.details as { retryAfter?: string } | undefined)?.retryAfter;
+  return Response.json(codexOverloadBody(), { status: 503,
+    headers: retryAfter ? { "Retry-After": retryAfter } : undefined });
+}
+
+function reconcileCodexError(input: {
+  status: number; text: string; headers: Headers; channel: ChannelRecord;
+  apiKey: RelayApiKeyContext; model: string; request: Request;
+}) {
+  const headers = new Headers(input.headers);
+  if ((input.status !== 502 && input.status !== 503) ||
+    codexRetryAfterMs(headers, input.text) === undefined) return { text: input.text, headers };
+  const pool = inspectCodexPool({ model: input.model, apiKey: input.apiKey,
+    failedCredentialId: input.channel.credentialId, codexRequest: { headers: input.request.headers,
+      native: new URL(input.request.url).pathname.startsWith("/backend-api/codex/") } });
+  const retryAfter = pool.healthyAlternative ? undefined : pool.retryAfter;
+  headers.delete("retry-after");
+  headers.delete("retry-after-ms");
+  if (retryAfter) headers.set("retry-after", retryAfter);
+  const event = codexErrorObject(input.text);
+  return { text: Object.keys(event).length ? JSON.stringify(rewriteCodexRetryAfter(event, retryAfter)) : input.text, headers };
 }
 
 async function forwardCodexStream(input: {
@@ -1743,6 +1799,7 @@ async function forwardCodexStream(input: {
       stream: true,
       sourceHeaders: input.request.headers,
       caller: input.apiKey.id,
+      signal: input.request.signal,
       native: new URL(input.request.url).pathname.startsWith("/backend-api/codex/"),
       channel: input.channel,
       promptCacheKey: input.promptCacheKey,
@@ -1767,6 +1824,7 @@ async function forwardCodexStream(input: {
     recordChannelFailure(input.channel, {
       statusCode: response.status,
       message: errorText.slice(0, 500) || response.statusText,
+      retryAfterMs: codexRetryAfterMs(response.headers, errorText),
     });
     appendSuccessLog({
       request: input.request,
@@ -1789,10 +1847,15 @@ async function forwardCodexStream(input: {
       upstreamBody: errorText,
       timing: input.timing,
     });
-    if (input.exposeUpstreamErrors) {
-      return new Response(errorText, { status: response.status, headers });
+    const reconciled = reconcileCodexError({ status: response.status, text: errorText, headers,
+      channel: input.channel, apiKey: input.apiKey, model, request: input.request });
+    if (codexErrorObject(errorText).error?.code === "server_is_overloaded") {
+      return new Response(JSON.stringify(codexOverloadBody()), { status: 503, headers: reconciled.headers });
     }
-    return upstreamErrorResponse(response.status, response.headers);
+    if (input.exposeUpstreamErrors) {
+      return new Response(reconciled.text, { status: response.status, headers: reconciled.headers });
+    }
+    return upstreamErrorResponse(response.status, reconciled.headers);
   }
   const fullLog = getFullRequestLoggingSetting();
   const upstreamCapture = createTextCapture();
@@ -1820,6 +1883,10 @@ async function forwardCodexStream(input: {
         {
           replay: input.replay,
           trace: timing?.modelTrace,
+          onTerminalError: event => codexErrorObject(reconcileCodexError({
+            status: codexErrorStatus(event), text: JSON.stringify(event), headers: response.headers,
+            channel, apiKey: logContext.apiKey, model, request: logContext.request,
+          }).text),
           onCompleted: (usage) => {
             recordChannelSuccess(channel);
             appendSuccessLog({
@@ -1832,9 +1899,11 @@ async function forwardCodexStream(input: {
           onError: (error, usage) => {
             const message =
               error instanceof Error ? error.message : String(error);
+            const status = codexErrorStatus(message);
             recordChannelFailure(channel, {
-              statusCode: 502,
+              statusCode: status,
               message,
+              retryAfterMs: codexRetryAfterMs(response.headers, message),
             });
             appendSuccessLog({
               ...logContext,
@@ -1860,6 +1929,7 @@ function createCodexUsageMeterStream(
   handlers: {
     replay?: ReturnType<typeof reasoningReplay>;
     trace?: StageTimer["modelTrace"];
+    onTerminalError?: (event: Record<string, unknown>) => Record<string, unknown>;
     onCompleted: (usage: UsageSnapshot) => void;
     onError: (error: unknown, usage: UsageSnapshot) => void;
     onFirstToken?: () => void;
@@ -1906,8 +1976,15 @@ function createCodexUsageMeterStream(
   ) {
     const frames = flush ? framer.flush() : framer.push(text);
     for (const frame of frames) {
+      if (completionReported) continue;
       if (frame.event?.type === "response.completed") handlers.replay?.complete(frame.event.response);
       if (frame.event?.type === "error" || frame.event?.type === "response.failed") handlers.replay?.reject(frame.data);
+      if (frame.event && ["error", "response.failed", "response.incomplete"].includes(String(frame.event.type))) {
+        reportErrorOnce(new Error(frame.data));
+        const event = handlers.onTerminalError?.(frame.event) || frame.event;
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        continue;
+      }
       handleCodexStreamFrame(
         frame.event,
         (nextUsage) => {
@@ -1946,7 +2023,7 @@ function createCodexUsageMeterStream(
         processText("", controller, true);
         if (upstreamCompleted) {
           reportCompletedOnce();
-        } else {
+        } else if (!completionReported) {
           throw new Error(
             "Upstream stream ended before response.completed; refusing to mark a truncated Codex stream as successful",
           );
@@ -2574,7 +2651,7 @@ async function handleCodexClaudeMessages(input: {
     return new Response(responsesStreamToClaude(response.body, model, restoreName), { status: 200, headers });
   }
   const result = await codexJson("/responses", converted, {
-    stream: true, sourceHeaders: request.headers, channel, promptCacheKey, timing,
+    stream: true, sourceHeaders: request.headers, signal: request.signal, channel, promptCacheKey, timing,
   });
   const raw = parseCodexSseResponse(result.text, timing.modelTrace) || result.json;
   const context = {

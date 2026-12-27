@@ -44,6 +44,9 @@ importers:
       shadcn:
         specifier: ^4.6.0
         version: 4.6.0(@types/node@24.12.2)(typescript@5.9.3)
+      socks:
+        specifier: ^2.8.8
+        version: 2.8.8
       socks-proxy-agent:
         specifier: ^10.0.0
         version: 10.0.0

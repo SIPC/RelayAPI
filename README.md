@@ -227,6 +227,9 @@ WEB_ACCESS_KEY=relay_web_...
 
 ```env
 CODEX_USER_AGENT="codex-tui/0.179.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.179.0)"
+# Optional additional inbound native-client products (comma-separated).
+# This does not change the unified outbound User-Agent.
+CODEX_EXTRA_USER_AGENTS="orca_desktop,T3 Code/"
 ```
 
 清除管理台全局设置后，会回退到环境变量或内置默认值；清除凭据覆盖后，会使用当前全局 User-Agent。

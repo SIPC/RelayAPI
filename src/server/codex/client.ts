@@ -11,7 +11,9 @@ import { serverConfig } from "@/src/server/config/env";
 import { parseCodexSseFrames } from "@/src/server/codex/sse";
 import { CodexResponsesSseFramer } from "@/src/server/codex/sse";
 import { applyCodexPersistent, hasPersistentTurn, rememberPersistentToolCall } from "@/src/server/codex/persistent";
-import type { CodexSocket } from "@/src/server/codex/websocket";
+import { CodexSocket } from "@/src/server/codex/websocket";
+import { isCodexClientUserAgent } from "@/src/server/codex/userAgent";
+import { codexClientModelCapabilities, normalizeCodexConfigurationUpdates } from "@/src/server/codex/clientCatalog";
 import { proxiedFetch } from "@/src/server/net/proxy";
 import {
   ensureFreshCredential,
@@ -77,7 +79,7 @@ export interface ToolNameMaps {
 }
 
 export function isNativeCodexRequest(headers: Headers) {
-  return /codex-desktop|codex desktop|codex-rs|codex_cli_rs|codex-tui|codex_exec|codex-acp|codex_acp/i.test(headers.get("user-agent") || "");
+  return isCodexClientUserAgent(headers.get("user-agent"));
 }
 
 export function codexUseSiwc(credential: { metadata: Record<string, unknown> }, headers: Headers, native = false) {
@@ -115,6 +117,7 @@ export async function codexFetch(
     socket?: CodexSocket;
     caller?: string;
     native?: boolean;
+    signal?: AbortSignal;
     timing?: StageTimer;
   },
 ) {
@@ -136,10 +139,12 @@ export async function codexFetch(
     payload,
     input.sourceHeaders.get("session_id") || input.sourceHeaders.get("session-id") || input.promptCacheKey,
   );
-  const useWebSocket =
-    input.socket &&
-    credential.upstreamTransport === "websocket" &&
-    upstreamPath === "/responses";
+  const httpToWebsocket = !input.socket && !directImages && upstreamPath === "/responses" &&
+    credential.metadata.http_to_websockets === true;
+  const ephemeralSocket = httpToWebsocket ? new CodexSocket() : undefined;
+  const socket = input.socket || ephemeralSocket;
+  const useWebSocket = Boolean(socket) && upstreamPath === "/responses" &&
+    (input.socket ? credential.upstreamTransport === "websocket" : httpToWebsocket);
   if (input.socket && !useWebSocket && (payload.previous_response_id || payload.generate === false)) {
     throw new HttpError(426, "websocket_unavailable", "Send full input over HTTP");
   }
@@ -149,7 +154,7 @@ export async function codexFetch(
         fastServiceTier: shouldUsePriorityServiceTier(credential),
         promptCacheKey,
         planType: credential.planType,
-        transport: useWebSocket ? "websocket" : "http",
+        transport: input.socket && useWebSocket ? "websocket" : "http",
         responsesLite: input.sourceHeaders.get("x-openai-internal-codex-responses-lite")?.toLowerCase() === "true",
         compact: upstreamPath === "/responses/compact",
         native,
@@ -176,6 +181,17 @@ export async function codexFetch(
     sourceHeaders: input.sourceHeaders,
     promptCacheKey,
   });
+  // Fetch Headers coalesces repeated list fields; restore individual nonblank
+  // values at the Node transport boundary instead of forwarding one joined line.
+  const multiValueHeaders: Record<string, string[]> = {};
+  if (!publicApi) for (const name of ["x-codex-exclude", "x-codex-exclude-stream-fields"]) {
+    const raw = input.sourceHeaders.get(name) || "";
+    // Preserve a caller's literal compact list (`a,b`) while expanding values
+    // that the Fetch Headers API joined from separate append() calls (`a, b`).
+    const values = raw.split(/,\s+/).map(v => v.trim()).filter(v => v.replace(/,/g, "").trim());
+    if (values.length) multiValueHeaders[name] = values;
+    else delete headers[canonicalHeaderName(name)];
+  }
   if (!directImages && !publicApi && upstreamPath === "/responses") {
     const tier = stringValue(upstreamPayload.service_tier);
     headers["X-Codex-Routing-Hint"] = `model=${upstreamPayload.model}${tier ? `;tier=${tier}` : ""}`;
@@ -184,7 +200,8 @@ export async function codexFetch(
     account: credential.id, channel: input.channel.id, protocol, session: promptCacheKey,
     route: `${publicApi ? "siwc" : "codex"}:${proxy?.enabled ? "proxy" : "direct"}`,
   });
-  if (useWebSocket && input.socket) {
+  if (useWebSocket && socket) {
+    if (ephemeralSocket) delete upstreamPayload.generate;
     const beta = input.sourceHeaders.get("openai-beta");
     const wsHeaders: Record<string, string> = { ...headers, "OpenAI-Beta": beta?.includes("responses_websockets=") ? beta : "responses_websockets=2026-02-06" };
     delete wsHeaders["Content-Type"];
@@ -196,7 +213,7 @@ export async function codexFetch(
       }
     }
     const trace = attempt("responses_ws");
-    const response = await input.socket.request({
+    const response = await socket.request({
       trace,
       httpUrl: url,
       headers: wsHeaders,
@@ -205,9 +222,13 @@ export async function codexFetch(
       channelId: input.channel.id,
       credentialId: credential.id,
       timeoutMs: serverConfig.streamRequestTimeoutMs,
+      signal: input.signal,
+      ephemeral: Boolean(ephemeralSocket),
+      multiValueHeaders,
     });
     if (!response.ok) trace?.http(response.headers, response.status);
-    if (response.status !== 426 || upstreamPayload.previous_response_id || upstreamPayload.generate === false) {
+    const fallback = ephemeralSocket ? [426, 404, 405, 501, 502, 503].includes(response.status) : response.status === 426;
+    if (!fallback || upstreamPayload.previous_response_id || upstreamPayload.generate === false) {
       return {
         response: observePersistentResponse(withAccountQuotaHeaders(response, "codex", credential.id), upstreamPayload),
         credential,
@@ -215,6 +236,7 @@ export async function codexFetch(
         upstreamRequestHeaders: wsHeaders,
       };
     }
+    ephemeralSocket?.close();
   }
   const json = codexJsonParts(upstreamPayload);
   let compressed: Blob | undefined;
@@ -224,10 +246,12 @@ export async function codexFetch(
       : await compressJson(json.parts());
   }
   const send = async () => {
-    const signal = AbortSignal.timeout(input.stream ? serverConfig.streamRequestTimeoutMs : serverConfig.requestTimeoutMs);
+    const timeoutSignal = AbortSignal.timeout(input.stream ? serverConfig.streamRequestTimeoutMs : serverConfig.requestTimeoutMs);
+    const signal = input.signal ? AbortSignal.any([input.signal, timeoutSignal]) : timeoutSignal;
     const post = async (body: string | Blob) => {
       const trace = attempt(directImages ? "unsupported" : input.stream ? "responses_sse" : "responses_json");
-      const result = await proxiedFetch(url, { method: "POST", headers, body, signal }, proxy);
+      const result = await proxiedFetch(url, { method: "POST", headers, body, signal }, proxy,
+        Object.keys(multiValueHeaders).length ? { multiValueHeaders } : {});
       trace?.http(result.headers, result.status);
       return result;
     };
@@ -330,6 +354,7 @@ export async function codexJson(
     promptCacheKey?: string | null;
     caller?: string;
     native?: boolean;
+    signal?: AbortSignal;
     timing?: StageTimer;
   },
 ) {
@@ -440,7 +465,9 @@ export function prepareCodexPayloadForUpstream(
     return {};
   }
   const upstreamPayload = { ...payload };
-  if (options.publicApi) return upstreamPayload;
+  if (options.publicApi) {
+    return normalizeCodexConfigurationUpdates(upstreamPayload, { model: String(upstreamPayload.model || ""), siwc: true });
+  }
   const promptCacheKey = resolveCodexPromptCacheKey(
     upstreamPayload,
     options.promptCacheKey,
@@ -460,6 +487,12 @@ export function prepareCodexPayloadForUpstream(
     caller: options.caller, headers: options.sourceHeaders, native: options.native,
     compact: options.compact, transport: options.transport, now: options.now, countOnly: options.countOnly,
   });
+  const suffix = parseModelThinkingSuffix(upstreamPayload.model);
+  normalizeCodexConfigurationUpdates(upstreamPayload, {
+    model: suffix.model,
+    siwc: false,
+    keepTopLevelEffort: suffix.hasSuffix,
+  });
   applyModelThinkingSuffix(upstreamPayload);
   const metadata = recordValue(upstreamPayload.client_metadata);
   const lite = options.responsesLite || String(metadata?.ws_request_header_x_openai_internal_codex_responses_lite).toLowerCase() === "true";
@@ -475,7 +508,7 @@ export function prepareCodexPayloadForUpstream(
     if (lite) upstreamPayload.input = items.filter(item => item?.type !== "web_search_call");
     else upstreamPayload.tools = [...tools, { type: "web_search" }];
   }
-  const liteModel = /^(?:gpt-6|gpt-5\.6-(?:sol|terra|luna)$|gpt-daybreak-(?:blue|red)-latest$|codex-auto-review$)/i.test(stringValue(upstreamPayload.model));
+  const liteModel = codexClientModelCapabilities(stringValue(upstreamPayload.model))?.useResponsesLite === true;
   const reasoning = recordValue(upstreamPayload.reasoning)?.effort ||
     items.some(item => item?.type === "configuration_update" && item.reasoning?.effort);
   if (lite || liteModel) {

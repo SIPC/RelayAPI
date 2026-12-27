@@ -13,6 +13,7 @@ import {
   CODEX_IMAGE_MODEL_IDS,
   isCodexImageModel,
 } from "@/src/server/codex/imageModels";
+import { codexClientModelCapabilities } from "@/src/server/codex/clientCatalog";
 
 const CREATED_2024_01_01 = 1704067200;
 const REMOTE_CATALOG_CACHE_MS = 3 * 60 * 60 * 1000;
@@ -345,6 +346,7 @@ function claudeDisplayName(id: string) {
 
 function normalizeModelEntry(entry: Record<string, unknown>): ModelEntry {
   const id = String(entry?.id || entry?.name || "").trim();
+  const client = codexClientModelCapabilities(id);
   return {
     ...structuredClone(entry || {}),
     id,
@@ -352,6 +354,13 @@ function normalizeModelEntry(entry: Record<string, unknown>): ModelEntry {
     owned_by: entry?.owned_by || entry?.ownedBy || "openai",
     ...(Object.hasOwn(codexPersistentCatalog, id) ? {
       thinking: { ...(entry.thinking && typeof entry.thinking === "object" ? entry.thinking : {}), modes: ["persistent"] },
+    } : {}),
+    ...(client ? {
+      codex_client_capabilities: {
+        supports_configuration_update: client.supportsConfigurationUpdate,
+        ...(client.useResponsesLite ? { use_responses_lite: true } : {}),
+        ...(client.thinkingLevels ? { thinking_levels: client.thinkingLevels } : {}),
+      },
     } : {}),
   };
 }

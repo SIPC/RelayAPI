@@ -1,8 +1,6 @@
 import "server-only";
 
-import nodeFetch, {
-  type RequestInit as NodeFetchRequestInit,
-} from "node-fetch";
+import nodeFetch, { type RequestInit as NodeFetchRequestInit } from "node-fetch";
 import { SocksProxyAgent } from "socks-proxy-agent";
 import type { CredentialProxyConfig } from "@/src/shared/types/entities";
 
@@ -28,9 +26,10 @@ export async function proxiedFetch(
   url: string,
   init: RequestInit = {},
   proxy: CredentialProxyConfig | null | undefined,
-  options: { retry?: boolean } = {},
+  options: { retry?: boolean; multiValueHeaders?: Record<string, string[]> } = {},
 ): Promise<Response> {
   if (!proxy?.enabled) {
+    if (options.multiValueHeaders) return doProxyFetch(url, init, undefined, options.multiValueHeaders);
     return options.retry === false ? fetch(url, init) : fetchWithDnsRetry(url, init);
   }
 
@@ -38,7 +37,7 @@ export async function proxiedFetch(
   cleanupIdleProxyAgents();
 
   try {
-    return await doProxyFetch(url, init, proxyKey);
+    return await doProxyFetch(url, init, proxyKey, options.multiValueHeaders);
   } catch (error) {
     if (options.retry === false || !isRetryableProxyError(error)) {
       throw wrapProxyError(proxy, error);
@@ -46,7 +45,7 @@ export async function proxiedFetch(
 
     destroyProxyAgent(proxyKey);
     try {
-      return await doProxyFetch(url, init, proxyKey);
+      return await doProxyFetch(url, init, proxyKey, options.multiValueHeaders);
     } catch (retryError) {
       throw wrapProxyError(proxy, retryError);
     }
@@ -87,12 +86,18 @@ function hasErrorCode(error: unknown, codes: Set<string>, depth = 0): boolean {
 async function doProxyFetch(
   url: string,
   init: RequestInit,
-  proxyKey: string,
+  proxyKey?: string,
+  multiValueHeaders?: Record<string, string[]>,
 ): Promise<Response> {
-  const agent = getProxyAgent(proxyKey);
+  const agent = proxyKey ? getProxyAgent(proxyKey) : undefined;
+  const requestHeaders: [string, string][] = [...new Headers(init.headers).entries()]
+    .filter(([name]) => !Object.keys(multiValueHeaders || {}).some(key => key.toLowerCase() === name));
+  for (const [name, values] of Object.entries(multiValueHeaders || {})) {
+    for (const value of values) requestHeaders.push([name, value]);
+  }
   const response = await nodeFetch(url, {
     method: init.method,
-    headers: init.headers as NodeFetchRequestInit["headers"],
+    headers: requestHeaders,
     body: init.body as NodeFetchRequestInit["body"],
     signal: init.signal as NodeFetchRequestInit["signal"],
     redirect: init.redirect as NodeFetchRequestInit["redirect"],
@@ -104,7 +109,7 @@ async function doProxyFetch(
   const body = response.body
     ? wrapProxyBodyStream(
         response.body as unknown as NodeReadableBody,
-        proxyKey,
+        proxyKey || "",
       )
     : null;
 

@@ -136,6 +136,9 @@ export const serverConfig = {
     process.env.CODEX_BASE_URL || "https://chatgpt.com/backend-api/codex"
   ).replace(/\/+$/, ""),
   codexDefaultModel: process.env.CODEX_DEFAULT_MODEL || "gpt-6.1-sol",
+  // Additional inbound native Codex client products. These never alter the
+  // unified outbound User-Agent profile.
+  codexExtraUserAgents: listEnv("CODEX_EXTRA_USER_AGENTS"),
   claudeRedirectUri:
     process.env.CLAUDE_REDIRECT_URI || "http://localhost:54545/callback",
   claudeBaseUrl: (

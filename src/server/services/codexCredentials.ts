@@ -261,6 +261,7 @@ export function patchCodexCredentialRouting(
     weight?: number;
     fastEnabled?: boolean;
     useSiwc?: boolean;
+    httpToWebsockets?: boolean;
     upstreamTransport?: CodexUpstreamTransport;
     userAgent?: string | null;
     useGlobalProxy?: boolean;
@@ -309,7 +310,11 @@ export function patchCodexCredentialRouting(
       ? { weight: Math.max(1, normalizeInteger(input.weight, 1)) }
       : {}),
     ...(fastEnabled !== undefined ? { fastEnabled } : {}),
-    ...(input.useSiwc !== undefined ? { metadata: { ...existing.metadata, use_siwc: Boolean(input.useSiwc) } } : {}),
+    ...(input.useSiwc !== undefined || input.httpToWebsockets !== undefined ? { metadata: {
+      ...existing.metadata,
+      ...(input.useSiwc !== undefined ? { use_siwc: Boolean(input.useSiwc) } : {}),
+      ...(input.httpToWebsockets !== undefined ? { http_to_websockets: Boolean(input.httpToWebsockets) } : {}),
+    } } : {}),
     ...(upstreamTransport !== undefined ? { upstreamTransport } : {}),
     ...userAgentPatch,
     ...(input.useGlobalProxy !== undefined
@@ -482,6 +487,7 @@ export function importCodexCredentialFromJson(
   const fastEnabled = booleanValue(parsed.fast_enabled ?? parsed.fastEnabled);
   const upstreamTransport =
     parsed.upstream_transport ?? parsed.upstreamTransport;
+  const httpToWebsockets = booleanValue(parsed.http_to_websockets ?? parsed.httpToWebsockets);
   const useGlobalProxy = booleanValue(
     parsed.use_global_proxy ?? parsed.useGlobalProxy,
   );
@@ -521,6 +527,7 @@ export function importCodexCredentialFromJson(
       imported_at: new Date().toISOString(),
       source_disabled: parsed.disabled,
       ...(fastEnabled !== undefined ? { fast_service_tier: fastEnabled } : {}),
+      ...(httpToWebsockets !== undefined ? { http_to_websockets: httpToWebsockets } : {}),
       ...(upstreamTransport !== undefined
         ? {
             upstream_transport:
@@ -979,6 +986,7 @@ function exportCodexCredentialJson(credential: CodexCredentialWithTokens) {
     fastEnabled: credential.fastEnabled,
     upstream_transport: credential.upstreamTransport,
     upstreamTransport: credential.upstreamTransport,
+    http_to_websockets: credential.metadata.http_to_websockets === true,
     use_global_proxy: credential.useGlobalProxy,
     useGlobalProxy: credential.useGlobalProxy,
     user_agent: credential.userAgent,

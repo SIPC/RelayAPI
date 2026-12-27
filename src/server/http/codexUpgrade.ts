@@ -8,6 +8,8 @@ import { CodexSocket } from "@/src/server/codex/websocket";
 import { authenticateRelayRequest } from "@/src/server/services/apiKeys";
 import { handleRawCodexResponses } from "@/src/server/http/relay";
 import { isHttpError } from "@/src/server/http/errors";
+import { codexErrorObject, codexErrorStatus, codexOverloadBody, isCodexOverload, rewriteCodexRetryAfter } from "@/src/server/codex/overload";
+import { inspectCodexPool } from "@/src/server/services/channels";
 
 // Next App Router handles POST but not Upgrade. Only the two Responses upgrade
 // routes are rewritten here. Each turn still runs normal auth, routing and metering.
@@ -40,10 +42,11 @@ export async function startCodexUpgradeServer(port: number) {
 
 function serve(client: WebSocket, url: string, headers: Headers) {
   const upstream = new CodexSocket();
+  const abort = new AbortController();
   let active = false;
   let previous: { model: string; managed: boolean; tier?: string } | undefined;
   client.on("error", () => client.terminate());
-  client.on("close", () => upstream.close());
+  client.on("close", () => { abort.abort(); upstream.close(); });
   const fail = (status: number, code: string) => {
     if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: "error", status, error: { code, message: code } }));
   };
@@ -65,11 +68,39 @@ function serve(client: WebSocket, url: string, headers: Headers) {
         else if (turn.client_metadata?.cpa_session_instructions) return fail(409, "session_instructions_missing");
       }
       if (typeof turn.model !== "string" || !turn.model.trim()) return fail(400, "missing_model");
+      const pinned = !!turn.previous_response_id;
+      const closeForFailure = (body: unknown, status: number, responseHeaders?: Headers) => {
+        const event = codexErrorObject(body);
+        const overload = isCodexOverload(event);
+        if (!overload && !(pinned && (status === 401 || status === 403 || status === 429 || status >= 500))) return false;
+        let apiKey;
+        try { apiKey = authenticateRelayRequest(new Request(url, { headers })); }
+        catch { return false; }
+        const pool = inspectCodexPool({ model: turn.model, apiKey, failedCredentialId: upstream.credentialId,
+          codexRequest: { headers, native: new URL(url).pathname.startsWith("/backend-api/codex/") } });
+        if (pinned && pool.healthyAlternative &&
+          (overload || status === 401 || status === 403 || status === 429 || status >= 500)) {
+          // Do not forward a terminal error before this close: the client must
+          // replay full input, not attempt a continuation on a different account.
+          client.close(1012, "upstream requires HTTP replay");
+          return true;
+        }
+        if (!overload) return false;
+        const retryAfter = pool.healthyAlternative ? undefined : pool.retryAfter || responseHeaders?.get("retry-after") || undefined;
+        const payload = pool.allCoolingOverload
+          ? { type: "error", status: 503, ...codexOverloadBody() }
+          : { ...event, type: "error", status };
+        client.send(JSON.stringify(rewriteCodexRetryAfter(payload, retryAfter)));
+        client.close(1013, "Codex servers are overloaded");
+        return true;
+      };
       delete turn.type;
       turn.stream = true;
-      const response = await handleRawCodexResponses(new Request(url, { method: "POST", headers, body: JSON.stringify(turn) }), upstream);
+      const response = await handleRawCodexResponses(new Request(url, { method: "POST", headers,
+        body: JSON.stringify(turn), signal: abort.signal }), upstream);
       if (!response.ok || !response.body) {
-        await response.body?.cancel();
+        const errorText = await response.text();
+        if (closeForFailure(errorText, response.status, response.headers)) return;
         return fail(response.status, response.status === 409 ? "previous_response_not_found" : "request_failed");
       }
       const framer = new CodexResponsesSseFramer();
@@ -80,6 +111,11 @@ function serve(client: WebSocket, url: string, headers: Headers) {
         if (client.readyState !== WebSocket.OPEN) return await reader.cancel();
         for (const frame of chunk.done ? framer.flush() : framer.push(chunk.value)) {
           if (!frame.event || terminal) continue;
+          if (["error", "response.failed", "response.incomplete"].includes(String(frame.event.type)) &&
+            closeForFailure(frame.event, codexErrorStatus(frame.event))) {
+            await reader.cancel();
+            return;
+          }
           if (frame.event.type === "response.completed") {
             previous = { model: turn.model, tier: turn.service_tier, managed: !!turn.client_metadata?.cpa_session_instructions };
             terminal = true;

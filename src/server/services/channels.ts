@@ -71,6 +71,8 @@ import { HttpError } from "@/src/server/http/errors";
 import { claudeQuotaFloorState, claudeQuotaRouting } from "@/src/server/services/claudeQuota";
 import { codexQuotaFloorState } from "@/src/server/services/codexQuota";
 import { getCredentialQuotaFloorPercent } from "@/src/server/services/settings";
+import { isCodexOverload } from "@/src/server/codex/overload";
+import { codexUseSiwc } from "@/src/server/codex/client";
 
 // Only request-local completion state lives in memory; account bindings live in SQLite.
 const claudeSessions = new WeakMap<ChannelRecord, {
@@ -255,12 +257,14 @@ export function selectChannel(input: {
   model: string;
   apiKey: RelayApiKeyContext;
   connection?: { channelId: string; credentialId: string };
+  codexRequest?: { headers: Headers; native?: boolean };
 }): { channel: ChannelRecord; credential: CodexCredentialWithTokens };
 export function selectChannel(input: {
   provider?: ChannelProvider;
   model: string;
   apiKey: RelayApiKeyContext;
   connection?: { channelId: string; credentialId: string };
+  codexRequest?: { headers: Headers; native?: boolean };
 }) {
   // This legacy entry point intentionally remains OAuth-only, including raw Codex requests.
   const provider = input.provider === "claude" ? "claude" : "codex";
@@ -304,6 +308,11 @@ export function selectChannel(input: {
 
   if (candidates.length === 0) {
     if (input.connection) throw new HttpError(409, "previous_response_not_found", "Resend full input on a new turn");
+    if (provider === "codex") {
+      const pool = inspectCodexPool({ model, apiKey: input.apiKey, codexRequest: input.codexRequest });
+      if (pool.allCoolingOverload) throw new HttpError(503, "server_is_overloaded",
+        "Our servers are currently overloaded. Please try again later.", { retryAfter: pool.retryAfter });
+    }
     throw floor.skipped.size ? quotaFloorError(floor.percent)
       : new HttpError(
         503,
@@ -422,6 +431,12 @@ function selectRequestChannel(
     // Low credentials are skipped across every channel first, so lower-priority
     // channels with headroom still serve. Only when none is left does this fail.
     if (floor.skipped.size) throw quotaFloorError(floor.percent);
+    if (oauthProvider === "codex") {
+      const pool = inspectCodexPool({ model, apiKey: input.apiKey, operation: input.operation,
+        codexRequest: input.request ? { headers: input.request.headers } : undefined });
+      if (pool.allCoolingOverload) throw new HttpError(503, "server_is_overloaded",
+        "Our servers are currently overloaded. Please try again later.", { retryAfter: pool.retryAfter });
+    }
     throw new HttpError(503, "no_available_channel", "No usable channel is available for this request");
   }
   const boundChannel = !binding?.failed && binding
@@ -492,7 +507,7 @@ export function recordChannelSuccess(channel: ChannelRecord) {
 
 export function recordChannelFailure(
   channel: ChannelRecord,
-  input: { statusCode?: number | null; message?: string | null },
+  input: { statusCode?: number | null; message?: string | null; retryAfterMs?: number | null },
 ) {
   const statusCode = input.statusCode ?? null;
   const session = claudeSessions.get(channel);
@@ -504,6 +519,17 @@ export function recordChannelFailure(
   if (channel.provider === "antigravity" && statusCode === 429) {
     updateChannel(channel.id, { lastError: input.message || null });
     return;
+  }
+  // Codex overloads are account-scoped even when the provider returns 502/503.
+  // Persist the cooldown so the next selection can reconcile the whole pool,
+  // rather than repeatedly pinning a failed account.
+  if (channel.provider === "codex" && (statusCode === 502 || statusCode === 503) &&
+    input.retryAfterMs && input.retryAfterMs > 0) {
+    const cooldownUntil = new Date(Date.now() + Math.min(input.retryAfterMs, 24 * 60 * 60 * 1000)).toISOString();
+    updateCredential(channel.provider, channel.credentialId, {
+      cooldownUntil,
+      lastError: input.message || null,
+    });
   }
   if (isCredentialScopedFailure(statusCode)) {
     const cooldownUntil = recordCredentialFailure(
@@ -547,6 +573,58 @@ export function recordChannelFailure(
 
 function isCredentialScopedFailure(statusCode: number | null) {
   return statusCode === 401 || statusCode === 403 || statusCode === 429;
+}
+
+// Inspect without selecting, touching last-used timestamps, or consuming random
+// routing weights. Apply the same model/key/capability/quota filters as selection,
+// but retain timed cooldowns to find the earliest actual pool recovery.
+export function inspectCodexPool(input: {
+  model: string; apiKey: RelayApiKeyContext; failedCredentialId?: string;
+  operation?: UpstreamOperation;
+  codexRequest?: { headers: Headers; native?: boolean };
+}) {
+  const now = Date.now();
+  const floor = quotaFloorFilter(input.model, now);
+  const modelCandidates = modelAllowlistCandidates("codex", input.model);
+  let earliest = Infinity;
+  let healthyAlternative = false;
+  let candidates = 0;
+  let allCoolingOverload = true;
+  const credentials = credentialRoutingMap("codex", listChannels().flatMap(c => c.credentialIds));
+  for (const channel of listChannels()) {
+    if (channel.provider !== "codex" || !supportsOperation(channel, input.operation ?? "responses") ||
+      !isChannelAvailable({ ...channel, cooldownUntil: null }, input.apiKey, input.model, modelCandidates, now) ||
+      (input.apiKey.modelAllowlist.length && !modelMatchesAllowlist(modelCandidates, input.apiKey.modelAllowlist))) continue;
+    for (const id of channel.credentialIds) {
+      const credential = credentials.get(id);
+      if (input.codexRequest && !codexCredentialEligible(id, input.codexRequest, now)) continue;
+      if (!credential || !availableCredentialsForChannel({ ...channel, credentialIds: [id] },
+        new Map([[id, { ...credential, cooldownUntil: null }]]), now, floor).length) continue;
+      candidates++;
+      const recovery = Math.max(Date.parse(channel.cooldownUntil || "") || 0,
+        Date.parse(credential.cooldownUntil || "") || 0);
+      if (recovery > now) earliest = Math.min(earliest, recovery);
+      else {
+        allCoolingOverload = false;
+        if (id !== input.failedCredentialId) healthyAlternative = true;
+      }
+      if (!isCodexOverload(credential.lastError)) allCoolingOverload = false;
+    }
+  }
+  return { healthyAlternative, allCoolingOverload: candidates > 0 && allCoolingOverload,
+    retryAfter: Number.isFinite(earliest) ? String(Math.max(1, Math.ceil((earliest - now) / 1000))) : undefined };
+}
+
+function codexCredentialEligible(id: string, request: { headers: Headers; native?: boolean }, now: number) {
+  const credential = getCodexCredentialWithTokens(id);
+  if (!credential) return false;
+  const siwc = codexUseSiwc(credential, request.headers, request.native);
+  const tokens = siwc ? credential.tokens.siwc : credential.tokens;
+  if (!tokens?.access_token) return false;
+  const expired = Date.parse(tokens.expired || "");
+  // The outer grant is renewed by the scheduler, not in request handling.
+  // SIWC can refresh in the foreground, so a refreshable nested grant remains eligible.
+  return !Number.isFinite(expired) || expired > now || (siwc && !!tokens.refresh_token);
 }
 
 function recordCredentialFailure(
