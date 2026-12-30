@@ -4,6 +4,7 @@ import { getLogDb, getMainDb } from "@/src/server/db/sqlite";
 import { calendarDate, statisticsZone } from "@/src/server/services/statisticsTime";
 import { jsonStringify, randomId } from "@/src/server/services/crypto";
 import type { StageTimingEntry } from "@/src/server/http/stageTimer";
+import type { ModelTrace } from "@/src/server/http/modelTrace";
 import { QUOTA_SNAPSHOT_RETENTION_MS } from "@/src/server/repositories/quotaSnapshots";
 import type {
   AdminOverviewStats,
@@ -32,6 +33,7 @@ const adminOverview = ((globalThis as { __relayAdminOverview?: {
 } }).__relayAdminOverview ??= { cache: null, pending: null });
 
 export interface RequestLogInput {
+  modelEvidence?: ReturnType<ModelTrace["modelEvidence"]>;
   id?: string;
   startedAt: string;
   completedAt?: string;
@@ -106,8 +108,9 @@ export function appendRequestLog(input: RequestLogInput) {
         model, status_code, latency_ms, api_key_id, api_key_prefix,
         api_key_name, channel_id, channel_name, credential_id, credential_email,
         prompt_tokens, completion_tokens, total_tokens, cached_tokens,
-        cache_write_tokens, cache_write_1h_tokens, error_code, error_message
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        cache_write_tokens, cache_write_1h_tokens, error_code, error_message,
+        requested_model, actual_model, model_match_status, model_evidence_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -135,6 +138,10 @@ export function appendRequestLog(input: RequestLogInput) {
       usage.cacheWrite1hTokens ?? null,
       input.errorCode || null,
       input.errorMessage || null,
+      input.modelEvidence ? input.modelEvidence.requestedModel : input.model || null,
+      input.modelEvidence?.actualModel ?? null,
+      input.modelEvidence?.status ?? "unknown",
+      input.modelEvidence ? jsonStringify(input.modelEvidence.evidence) : null,
     );
 
   if (usage.totalTokens > 0) {
@@ -658,6 +665,10 @@ export interface PublicRequestLogRow {
   cached_tokens: number;
   cache_hit_rate: number;
   error_code: string | null;
+  requested_model: string | null;
+  actual_model: string | null;
+  model_match_status: string;
+  model_evidence: unknown;
 }
 
 export interface PublicRequestLogDetail {
@@ -774,7 +785,8 @@ export function getRequestLogDetail(id: string): PublicRequestLogDetail | null {
         ${firstTokenLatencySelect("request_logs")},
         api_key_id, api_key_prefix, api_key_name, channel_name,
         credential_email, prompt_tokens, completion_tokens, total_tokens,
-        cached_tokens, error_code, error_message
+        cached_tokens, error_code, error_message, requested_model, actual_model,
+        model_match_status, model_evidence_json
       FROM request_logs
       WHERE id = ?`,
     )
@@ -823,7 +835,8 @@ export function queryRequestLogs(
         ${firstTokenLatencySelect("request_logs")},
         api_key_id, api_key_prefix, api_key_name, channel_name,
         credential_email, prompt_tokens, completion_tokens, total_tokens,
-        cached_tokens, error_code
+        cached_tokens, error_code, requested_model, actual_model,
+        model_match_status, model_evidence_json
       FROM request_logs
       ${where}
       ORDER BY started_at DESC
@@ -1954,6 +1967,10 @@ function toPublicRequestLogRow(
       Number(row.prompt_tokens || 0),
     ),
     error_code: nullableString(row.error_code),
+    requested_model: nullableString(row.requested_model),
+    actual_model: nullableString(row.actual_model),
+    model_match_status: String(row.model_match_status || "unknown"),
+    model_evidence: parseJsonValue(row.model_evidence_json),
   };
 }
 

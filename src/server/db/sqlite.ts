@@ -900,6 +900,13 @@ function migrateLogDb(db: DatabaseSync) {
     CREATE TABLE model_baselines (bucket TEXT PRIMARY KEY, cutoff INTEGER NOT NULL, stats TEXT NOT NULL) STRICT;
     CREATE TABLE model_replay (version TEXT PRIMARY KEY, watermark INTEGER NOT NULL) STRICT;
   `);
+  applyMigration(db, "019_request_model_evidence", (database) => {
+    addColumnIfMissing(database, "request_logs", "requested_model", "TEXT");
+    addColumnIfMissing(database, "request_logs", "actual_model", "TEXT");
+    addColumnIfMissing(database, "request_logs", "model_match_status", "TEXT NOT NULL DEFAULT 'unknown'");
+    addColumnIfMissing(database, "request_logs", "model_evidence_json", "TEXT");
+    database.exec("CREATE INDEX IF NOT EXISTS idx_request_logs_model_status ON request_logs(model_match_status, started_at)");
+  });
 }
 
 function addColumnIfMissing(

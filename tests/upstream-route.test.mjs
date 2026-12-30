@@ -427,6 +427,45 @@ test("tool baselines use distinct argument reads, never text or terminal timing"
   assert.ok(!JSON.stringify(getLogDb().prepare('SELECT * FROM model_observations').all()).includes('private-args'));
 });
 
+test("request logs compare only this response's declarations, including SSE header arrays", async () => {
+  const { getRequestLogDetail, queryRequestLogs } = await import("../src/server/repositories/logs.ts");
+  const model = "gpt-6-astra";
+  const luna = "gpt-6-luna";
+  const fixture = setup("openai", { model });
+  for (const [metadata, actual, status, source] of [
+    [{ response: { headers: [["OpenAI-Model", [luna]]] } }, luna, "mismatch", "response.headers.openai-model"],
+    [{ headers: { "X-OpenAI-Model": [model] } }, model, "match", "headers.x-openai-model"],
+    [{}, null, "missing"],
+    [{ model, response: { model: luna } }, null, "unknown", "response.model"],
+  ]) {
+    reply = (_, res) => sendSse(res, event("response.created", metadata)
+      + event("response.completed", { response: { status: "completed", usage } }));
+    const response = await run(fixture, "responses", { ...payloadFor("responses", model), stream: true });
+    await response.text();
+    const { id } = lastLog(fixture.channel);
+    for (const log of [getRequestLogDetail(id).log, queryRequestLogs().data.find(row => row.id === id)]) {
+      assert.equal(log.status_code, 200);
+      assert.deepEqual([log.requested_model, log.actual_model, log.model_match_status], [model, actual, status]);
+      assert.equal(log.model_evidence[0]?.source, source);
+    }
+  }
+  for (const cancel of [true, false]) {
+    reply = (_, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(event("response.created", { response: { model: luna } }));
+      if (!cancel) res.end(event("response.failed", { response: { status: "failed" } }));
+    };
+    const response = await run(fixture, "responses", { ...payloadFor("responses", model), stream: true });
+    const reader = response.body.getReader();
+    await reader.read();
+    if (cancel) await reader.cancel();
+    else while (!(await reader.read()).done) { /* drain */ }
+    const log = lastLog(fixture.channel);
+    assert.ok(log.status_code >= 400);
+    assert.deepEqual([log.requested_model, log.actual_model, log.model_match_status], [model, luna, "mismatch"]);
+  }
+});
+
 test("passive collection preserves OpenAI wire bytes and joins only observed attempts to logs", async t => {
   const { observations } = await import("../src/server/repositories/observationQueue.ts");
   const { getRequestLogDetail } = await import("../src/server/repositories/logs.ts");

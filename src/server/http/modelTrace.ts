@@ -7,6 +7,7 @@ import type { StageTimer } from "@/src/server/http/stageTimer";
 import { observations } from "@/src/server/repositories/observationQueue";
 
 type Value = Record<string, unknown>;
+export type ModelMatchStatus = "match" | "mismatch" | "missing" | "unknown";
 type Context = { account: string; channel: string; route: string; protocol: string; session?: unknown };
 const obj = (v: unknown) => v && typeof v === "object" ? v as Value : undefined;
 const model = (v: unknown) => typeof v === "string" && !/^(sk-|bearer|eyJ)/i.test(v.trim()) && /^[\w.:/()+-]{1,128}$/.test(v.trim()) ? v.trim() : null;
@@ -195,8 +196,19 @@ export class ModelTrace {
     for (const key in headers) {
       if (--budget < 0) { this.flags.add("trace_truncated"); break; }
       if (!Object.hasOwn(headers,key)) continue;
-      const raw = headers[key];
-      const name = key.toLowerCase();
+      const entry = headers[key];
+      let field = key, raw = entry;
+      if (Array.isArray(headers)) {
+        if (Array.isArray(entry)) [field, raw] = entry;
+        else {
+          const item = obj(entry);
+          if (!item) continue;
+          if (typeof item.name === "string") { field = item.name; raw = item.value; }
+          else { this.headers(item, prefix, event, ms); continue; }
+        }
+        if (typeof field !== "string") continue;
+      }
+      const name = field.toLowerCase();
       if (name === "x-request-id" || name === "request-id") this.requestRef ??= ref("request", raw);
       if (name === "x-codex-safety-buffering-faster-model") this.safety ??= model(raw);
       if (name !== "openai-model" && name !== "x-openai-model") continue;
@@ -286,6 +298,15 @@ export class ModelTrace {
   }
 
   private disable() { this.ended = true; observations.errors++; }
+
+  modelEvidence() {
+    const requestedModel = this.meta.requested;
+    const actualModel = this.conflict ? null : this.declared ?? null;
+    const status: ModelMatchStatus = this.conflict || this.flags.has("parse_error") ? "unknown" : !actualModel ? "missing"
+      : !requestedModel ? "unknown" : requestedModel === actualModel ? "match" : "mismatch";
+    const evidence = this.changes.map(([source, name, event]) => ({ source, model: name ?? this.meta.forwarded, event }));
+    return { requestedModel, actualModel, status, evidence };
+  }
 
   finish(reason: string) {
     if (this.ended) return;
