@@ -1,26 +1,16 @@
 import "server-only";
 
 import nodeFetch, { type RequestInit as NodeFetchRequestInit } from "node-fetch";
-import { SocksProxyAgent } from "socks-proxy-agent";
+import { createProxyAgent, proxyUrl } from "@/src/server/net/socks";
 import type { CredentialProxyConfig } from "@/src/shared/types/entities";
 
 type CachedProxyAgent = {
-  agent: SocksProxyAgent;
+  agent: ReturnType<typeof createProxyAgent>;
   lastUsedAt: number;
 };
 
 const proxyAgents = new Map<string, CachedProxyAgent>();
 const PROXY_AGENT_IDLE_TTL_MS = 10 * 60 * 1000;
-const PROXY_AGENT_RETRYABLE_ERROR_CODES = new Set([
-  "ECONNRESET",
-  "EPIPE",
-  "ETIMEDOUT",
-  "ECONNREFUSED",
-  "EHOSTUNREACH",
-  "ENETUNREACH",
-  "UND_ERR_SOCKET",
-  "UND_ERR_CONNECT_TIMEOUT",
-]);
 
 export async function proxiedFetch(
   url: string,
@@ -37,18 +27,9 @@ export async function proxiedFetch(
   cleanupIdleProxyAgents();
 
   try {
-    return await doProxyFetch(url, init, proxyKey, options.multiValueHeaders);
+    return await doProxyFetch(url, init, getProxyAgent(proxyKey, options.retry !== false), options.multiValueHeaders);
   } catch (error) {
-    if (options.retry === false || !isRetryableProxyError(error)) {
-      throw wrapProxyError(proxy, error);
-    }
-
-    destroyProxyAgent(proxyKey);
-    try {
-      return await doProxyFetch(url, init, proxyKey, options.multiValueHeaders);
-    } catch (retryError) {
-      throw wrapProxyError(proxy, retryError);
-    }
+    throw wrapProxyError(proxy, error);
   }
 }
 
@@ -86,10 +67,9 @@ function hasErrorCode(error: unknown, codes: Set<string>, depth = 0): boolean {
 async function doProxyFetch(
   url: string,
   init: RequestInit,
-  proxyKey?: string,
+  agent?: CachedProxyAgent["agent"],
   multiValueHeaders?: Record<string, string[]>,
 ): Promise<Response> {
-  const agent = proxyKey ? getProxyAgent(proxyKey) : undefined;
   const requestHeaders: [string, string][] = [...new Headers(init.headers).entries()]
     .filter(([name]) => !Object.keys(multiValueHeaders || {}).some(key => key.toLowerCase() === name));
   for (const [name, values] of Object.entries(multiValueHeaders || {})) {
@@ -107,10 +87,7 @@ async function doProxyFetch(
   const headers = new Headers();
   response.headers.forEach((value, name) => headers.append(name, value));
   const body = response.body
-    ? wrapProxyBodyStream(
-        response.body as unknown as NodeReadableBody,
-        proxyKey || "",
-      )
+    ? wrapProxyBodyStream(response.body as unknown as NodeReadableBody)
     : null;
 
   return new Response(body, {
@@ -131,7 +108,6 @@ type NodeReadableBody = {
 
 function wrapProxyBodyStream(
   body: NodeReadableBody,
-  proxyKey: string,
 ): ReadableStream<Uint8Array> {
   let ended = false;
   let canceled = false;
@@ -178,15 +154,11 @@ function wrapProxyBodyStream(
       "Proxy response body closed before upstream stream completed",
     );
     cleanup();
-    destroyProxyAgent(proxyKey);
     controllerRef?.error(error);
   }
 
   function onError(error: unknown) {
     cleanup();
-    if (isRetryableProxyError(error)) {
-      destroyProxyAgent(proxyKey);
-    }
     controllerRef?.error(error);
   }
 
@@ -225,31 +197,17 @@ function toUint8Array(value: unknown) {
   return new Uint8Array();
 }
 
-function getProxyAgent(proxyKey: string) {
+function getProxyAgent(url: string, retry: boolean) {
+  const proxyKey = `${retry}:${url}`;
   const existing = proxyAgents.get(proxyKey);
   if (existing) {
     existing.lastUsedAt = Date.now();
     return existing.agent;
   }
 
-  const agent = new SocksProxyAgent(proxyKey, {
-    // SOCKS tunnels for long-lived SSE streams are more stable when sockets
-    // are not reused after GOST/NAT/upstream half-closes an idle connection.
-    keepAlive: false,
-    maxSockets: 64,
-    timeout: 120_000,
-  });
+  const agent = createProxyAgent(url, 120_000, retry);
   proxyAgents.set(proxyKey, { agent, lastUsedAt: Date.now() });
   return agent;
-}
-
-function destroyProxyAgent(proxyKey: string) {
-  const cached = proxyAgents.get(proxyKey);
-  if (!cached) {
-    return;
-  }
-  proxyAgents.delete(proxyKey);
-  cached.agent.destroy();
 }
 
 function cleanupIdleProxyAgents() {
@@ -258,53 +216,9 @@ function cleanupIdleProxyAgents() {
     if (now - cached.lastUsedAt < PROXY_AGENT_IDLE_TTL_MS) {
       continue;
     }
+    // No keep-alive sockets. Evict without terminating unrelated active SSE.
     proxyAgents.delete(proxyKey);
-    cached.agent.destroy();
   }
-}
-
-function isRetryableProxyError(error: unknown) {
-  if (!error || typeof error !== "object") {
-    return false;
-  }
-  const current = error as {
-    code?: unknown;
-    message?: unknown;
-    cause?: unknown;
-  };
-
-  const code = String(current.code || "").toUpperCase();
-  if (code && PROXY_AGENT_RETRYABLE_ERROR_CODES.has(code)) {
-    return true;
-  }
-
-  const message = String(current.message || "").toLowerCase();
-  if (
-    message.includes("premature close") ||
-    message.includes("premature socket close") ||
-    message.includes("socket hang up") ||
-    message.includes("other side closed") ||
-    message.includes("socket") ||
-    message.includes("timed out") ||
-    message.includes("econnreset") ||
-    message.includes("aborted") ||
-    message.includes("network")
-  ) {
-    return true;
-  }
-
-  if (current.cause && current.cause !== error) {
-    return isRetryableProxyError(current.cause);
-  }
-
-  return false;
-}
-
-function proxyUrl(proxy: CredentialProxyConfig) {
-  const auth = proxy.username
-    ? `${encodeURIComponent(proxy.username)}:${encodeURIComponent(proxy.password)}@`
-    : "";
-  return `${proxy.type}://${auth}${proxy.host}:${proxy.port}`;
 }
 
 function publicProxyLabel(proxy: CredentialProxyConfig) {

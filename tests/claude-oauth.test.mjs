@@ -355,7 +355,7 @@ test("scheduler does not rotate a shared token twice from stale duplicate snapsh
   assert.equal(getClaudeCredentialWithTokens("scheduled-shared-b").tokens.refresh_token, "scheduled-rotated");
 });
 
-test("proxiedFetch no-retry option prevents proxy reset replay and preserves default consumers", async () => {
+test("proxiedFetch never replays a reset of unknown origin, even with default retries", async () => {
   const proxy = { enabled: true, type: "socks5", host: "127.0.0.1", port: 9, username: "", password: "" };
   let attempts = 0;
   globalThis.__claudeOAuthProxyFetch = async () => {
@@ -365,7 +365,7 @@ test("proxiedFetch no-retry option prevents proxy reset replay and preserves def
   await assert.rejects(proxiedFetch("https://synthetic.invalid", {}, proxy, { retry: false }));
   assert.equal(attempts, 1);
   await assert.rejects(proxiedFetch("https://synthetic.invalid", {}, proxy));
-  assert.equal(attempts, 3);
+  assert.equal(attempts, 2);
 });
 
 test("OAuth refresh also opts out of proxy retries", async () => {

@@ -78,8 +78,15 @@ test("Claude bridge uses real helper, ordered HTTPS through SOCKS, and streaming
   await once(upstream, "listening");
   // The fixed upstream host is mapped only inside this synthetic SOCKS server.
   // No production endpoint override or real credentials are used.
+  let connections = 0, drops = 0;
   const socks = net.createServer(socket => {
     track(socket);
+    connections++;
+    if (drops > 0) {
+      drops--;
+      socket.once("data", () => socket.destroy());
+      return;
+    }
     let buffer = Buffer.alloc(0);
     let stage = "hello";
     socket.on("data", function read(chunk) {
@@ -146,6 +153,16 @@ test("Claude bridge uses real helper, ordered HTTPS through SOCKS, and streaming
     assert.equal(capture.body, payload);
     assert.ok(targets.every(([host, port]) => host === "api.anthropic.com" && port === 443));
     assert.ok(captures.every(({ lines }) => !lines.some(line => /relay-transport|proxy-authorization|user:@|p:\//i.test(line))));
+  });
+  await t.test("SOCKS negotiation can reconnect once before a single Claude POST", async () => {
+    const before = captures.length, start = connections;
+    drops = 1;
+    assert.equal((await (await send()).json()).body, payload);
+    assert.equal(connections - start, 2);
+    drops = 2;
+    await assert.rejects(send());
+    assert.equal(connections - start, 4);
+    assert.equal(captures.length - before, 1);
   });
   await t.test("all advertised response encodings decode without stale length headers", async () => {
     for (const kind of ["gzip", "deflate", "br", "zstd"]) {

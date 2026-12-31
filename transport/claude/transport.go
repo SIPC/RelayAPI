@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	tls "github.com/refraction-networking/utls"
@@ -105,7 +107,20 @@ func proxyDialer(raw string) (proxy.ContextDialer, error) {
 	if !ok {
 		return nil, errors.New("proxy lacks cancellation")
 	}
-	return cd, nil
+	return socksDialer{cd}, nil
+}
+
+type socksDialer struct{ proxy.ContextDialer }
+
+func (d socksDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	// Only SOCKS negotiation can be repeated, before TLS or HTTP owns the socket.
+	conn, err := d.ContextDialer.DialContext(ctx, network, addr)
+	if err != nil && ctx.Err() == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH)) {
+		return d.ContextDialer.DialContext(ctx, network, addr)
+	}
+	return conn, err
 }
 
 type cachedTransport struct {

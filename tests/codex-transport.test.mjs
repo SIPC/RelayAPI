@@ -24,6 +24,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 const { codexFetch } = await import("../src/server/codex/client.ts");
 const { codexSessionKey } = await import("../src/server/codex/session.ts");
 const { CodexSocket } = await import("../src/server/codex/websocket.ts");
+const { proxiedFetch } = await import("../src/server/net/proxy.ts");
 const { upsertCodexCredential } = await import("../src/server/repositories/codexCredentials.ts");
 const { patchCodexCredentialRouting, importCodexCredentialFromJson, exportCodexCredential } = await import("../src/server/services/codexCredentials.ts");
 const { createChannel } = await import("../src/server/services/channels.ts");
@@ -233,6 +234,74 @@ test("request cancellation interrupts a handshake and active stream without leak
     assert.match(await (await reusable.request({ httpUrl: baseUrl + "/responses", headers: {}, payload: { ...payload, previous_response_id: "resp-transport" },
       timeoutMs: 1000, channelId: "c", credentialId: "a" })).text(), /response.completed/);
   } finally { reusable.close(); }
+});
+
+test("HTTP and WS retry only SOCKS setup, never a sent POST or interrupted SSE", { timeout: 5000 }, async t => {
+  const accepted = [];
+  const posts = [];
+  let drops = 1, mode = "ok", stream;
+  const target = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    posts.push(body);
+    if (req.url === "/reset") return req.socket.destroy();
+    if (req.url === "/stream") {
+      stream = res;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      return res.write("data: first\n\n");
+    }
+    res.end("ok");
+  });
+  const socks = net.createServer(socket => {
+    accepted.push(socket);
+    socket.once("data", () => {
+      if (drops > 0) { drops--; return socket.destroy(); }
+      if (mode === "stall") return;
+      if (mode === "reject") return socket.end(Buffer.from([5, 255]));
+      socket.write(Buffer.from([5, 0]));
+      socket.once("data", request => {
+        assert.equal(request.readUInt16BE(request.length - 2), upstream.address().port);
+        socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+        (mode === "ws" ? upstream : target).emit("connection", socket);
+      });
+    });
+  });
+  socks.listen(0, "127.0.0.1");
+  await once(socks, "listening");
+  const ws = new CodexSocket();
+  t.after(() => { ws.close(); for (const s of accepted) s.destroy(); socks.close(); });
+  const proxy = { enabled: true, type: "socks5h", host: "127.0.0.1", port: socks.address().port, username: "", password: "" };
+  const post = (path, options, signal) => proxiedFetch(baseUrl + path, { method: "POST", body: path, signal }, proxy, options);
+  assert.equal(await (await post("/ok")).text(), "ok");
+  assert.equal(accepted.length, 2);
+  const reader = (await post("/stream")).body.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), "data: first\n\n");
+  await assert.rejects(post("/reset"));
+  assert.equal(accepted.length, 4);
+  assert.equal(stream.destroyed, false);
+  stream.destroy();
+  await assert.rejects(reader.read());
+  assert.deepEqual(posts, ["/ok", "/stream", "/reset"]);
+  drops = 3;
+  await assert.rejects(post("/disabled", { retry: false }));
+  assert.equal(accepted.length, 5);
+  await assert.rejects(post("/limit"));
+  assert.equal(accepted.length, 7);
+  mode = "reject";
+  await assert.rejects(post("/auth"));
+  assert.equal(accepted.length, 8);
+  mode = "stall";
+  const closed = once(socks, "connection").then(([socket]) => once(socket, "close"));
+  await assert.rejects(post("/timeout", {}, AbortSignal.timeout(100)));
+  await closed;
+  assert.equal(accepted.length, 9);
+  mode = "ws"; drops = 1;
+  const before = calls.length;
+  const response = await ws.request({ httpUrl: baseUrl + "/responses", headers: {}, payload, timeoutMs: 1000,
+    channelId: "c", credentialId: "a", proxy });
+  assert.match(await response.text(), /response.completed/);
+  assert.equal(accepted.length, 11);
+  assert.equal(calls.length, before + 1);
 });
 
 test("canceling a blocked SOCKS negotiation closes the proxy socket immediately", { timeout: 5000 }, async () => {

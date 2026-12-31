@@ -1,13 +1,8 @@
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { lookup } from "node:dns/promises";
-import { connect, isIP } from "node:net";
-import { connect as connectTls } from "node:tls";
-import { SocksClient } from "socks";
 import { WebSocket, type RawData } from "ws";
-import { SocksProxyAgent } from "socks-proxy-agent";
+import { createProxyAgent, proxyUrl } from "@/src/server/net/socks";
 import { HttpError } from "@/src/server/http/errors";
 import type { CredentialProxyConfig } from "@/src/shared/types/entities";
 
@@ -62,35 +57,7 @@ export class CodexSocket {
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       const handshakeAbort = new AbortController();
       const handshakeSignal = input.signal ? AbortSignal.any([input.signal, handshakeAbort.signal]) : handshakeAbort.signal;
-      const agent = proxy?.enabled ? new SocksProxyAgent(proxyUrl(proxy), { timeout: Math.min(30000, input.timeoutMs) }) : undefined;
-      if (agent) {
-        // socks-proxy-agent cannot cancel its in-progress SOCKS negotiation.
-        // Own that socket until negotiation completes, then let ws own it.
-        agent.connect = async (req, options) => {
-          const target = options.host || url.hostname;
-          const host = agent.shouldLookup ? (await lookup(target)).address : target;
-          handshakeSignal.throwIfAborted();
-          const tunnel = connect({ host: agent.proxy.host || agent.proxy.ipaddress!, port: agent.proxy.port });
-          const abort = () => tunnel.destroy(new Error("Codex SOCKS handshake canceled"));
-          handshakeSignal.addEventListener("abort", abort, { once: true });
-          try {
-            await once(tunnel, "connect", { signal: handshakeSignal });
-            await SocksClient.createConnection({ proxy: agent.proxy, destination: { host, port: Number(options.port || (url.protocol === "wss:" ? 443 : 80)) },
-              command: "connect", existing_socket: tunnel, timeout: Math.min(30000, input.timeoutMs) });
-            handshakeSignal.throwIfAborted();
-            if (!options.secureEndpoint) return tunnel;
-            const tls = connectTls({ ...options, socket: tunnel,
-              servername: options.servername || (isIP(target) ? undefined : target) });
-            tls.once("error", error => { req.destroy(error); tunnel.destroy(); });
-            return tls;
-          } catch (error) {
-            tunnel.destroy();
-            throw error;
-          } finally {
-            handshakeSignal.removeEventListener("abort", abort);
-          }
-        };
-      }
+      const agent = proxy?.enabled ? createProxyAgent(proxyUrl(proxy), Math.min(30000, input.timeoutMs), true, handshakeSignal) : undefined;
       const ws = new WebSocket(url, { headers: { ...headers, ...input.multiValueHeaders }, agent,
         handshakeTimeout: Math.min(30000, input.timeoutMs), perMessageDeflate: true });
       this.ws = ws;
@@ -188,11 +155,4 @@ export class CodexSocket {
     responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8");
     return new Response(body, { headers: responseHeaders });
   }
-}
-
-function proxyUrl(proxy: CredentialProxyConfig) {
-  const auth = proxy.username
-    ? `${encodeURIComponent(proxy.username)}:${encodeURIComponent(proxy.password)}@`
-    : "";
-  return `${proxy.type}://${auth}${proxy.host}:${proxy.port}`;
 }
