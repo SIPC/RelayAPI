@@ -248,6 +248,20 @@ test("blank key patches preserve ciphertext; rotations and routing patches retur
   assert.equal(credentialRepo.updateUpstreamCredential("missing", {}), null);
 });
 
+test("pool deletion requires releasing both Claude OAuth and API key bindings", async () => {
+  const { createPublicProxyPoolItem, removePublicProxyPoolItem } = await import("../src/server/services/proxyPool.ts");
+  const pool = createPublicProxyPoolItem({ name: "shared", host: "127.0.0.1", port: 1081 });
+  const key = upstream("openai", { proxyPoolId: pool.id });
+  rejectsCode(() => removePublicProxyPoolItem(pool.id), "proxy_pool_in_use", 409);
+  const { credentialId } = oauth("claude");
+  claudeRepo.updateClaudeCredential(credentialId, { proxyPoolId: pool.id });
+  credentials.patchUpstreamCredential(key.id, { proxyPoolId: null });
+  rejectsCode(() => removePublicProxyPoolItem(pool.id), "proxy_pool_in_use", 409);
+  claudeRepo.updateClaudeCredential(credentialId, { proxyPoolId: null });
+  removePublicProxyPoolItem(pool.id);
+  rejectsCode(() => removePublicProxyPoolItem(pool.id), "proxy_pool_not_found", 404);
+});
+
 test("proxy precedence remains credential > enabled pool > opted-in global, with private secrets retained", () => {
   const pool = createProxyPoolItem({ name: "pool", enabled: true, type: "socks5h", host: "pool.invalid", port: 1081, username: "pool-user", password: "pool-secret", notes: "" });
   patchGlobalSettings({ proxy: { enabled: true, type: "socks5", host: "global.invalid", port: 1082, username: "global-user", password: "global-secret" } });

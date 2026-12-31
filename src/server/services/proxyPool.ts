@@ -11,7 +11,9 @@ import {
   updateProxyPoolItem,
   type SaveProxyPoolItemInput,
 } from "@/src/server/repositories/proxyPool";
+import { listClaudeCredentials } from "@/src/server/repositories/claudeCredentials";
 import { listCodexCredentials } from "@/src/server/repositories/codexCredentials";
+import { listUpstreamCredentials } from "@/src/server/repositories/upstreamCredentials";
 import type {
   CredentialProxyConfig,
   CredentialProxyType,
@@ -56,9 +58,11 @@ export function patchPublicProxyPoolItem(id: string, input: unknown) {
 }
 
 export function removePublicProxyPoolItem(id: string) {
-  const referencingCredentials = listCodexCredentials().filter(
-    (credential) => credential.proxyPoolId === id,
-  );
+  const referencingCredentials = [
+    ...listCodexCredentials(),
+    ...listClaudeCredentials(),
+    ...listUpstreamCredentials(),
+  ].filter((credential) => credential.proxyPoolId === id);
   if (referencingCredentials.length > 0) {
     throw new HttpError(
       409,

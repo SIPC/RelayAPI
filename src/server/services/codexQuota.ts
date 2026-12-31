@@ -13,12 +13,11 @@ import {
   upsertCodexQuotaCache,
 } from "@/src/server/repositories/quota";
 import { recordQuotaSnapshots } from "@/src/server/repositories/quotaSnapshots";
-import { ensureFreshCredential } from "@/src/server/services/codexCredentials";
+import { ensureFreshCredential, resolveCredentialProxy } from "@/src/server/services/codexCredentials";
 import { evaluateQuotaFloor, type QuotaFloorWindow } from "@/src/server/services/quotaFloor";
 import {
   getCredentialQuotaFloorPercent,
   getEffectiveCodexUserAgent,
-  getGlobalProxySetting,
 } from "@/src/server/services/settings";
 import type {
   CodexCredentialRecord,
@@ -179,11 +178,7 @@ async function refreshCodexQuota(credentialId: string, includeRaw: boolean): Pro
         signal: AbortSignal.timeout(QUOTA_TIMEOUT_MS),
         redirect: "error",
       },
-      credential.proxy?.enabled
-        ? credential.proxy
-        : credential.useGlobalProxy
-          ? getGlobalProxySetting()
-          : null,
+      resolveCredentialProxy(credential),
     );
 
     const text = await response.text();

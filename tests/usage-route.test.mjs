@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -252,6 +254,24 @@ test("two credentials keep four independent rows, reset times, 0% and 100%; extr
     assert.equal(configured.request.url, "https://relay.invalid/prefix/v1/usage");
     assert.equal(configured.request.headers.Authorization, "Bearer synthetic-key");
   }
+});
+
+test("WHAM uses the bound pool and never retries a rejected proxy directly", async (t) => {
+  const { createPublicProxyPoolItem } = await import("../src/server/services/proxyPool.ts");
+  let greeted = false;
+  const proxy = net.createServer(socket => socket.once("data", data => {
+    greeted = data[0] === 5;
+    socket.end(Buffer.from([5, 255]));
+  }));
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => proxy.close());
+  const pool = createPublicProxyPoolItem({ name: "WHAM", host: "127.0.0.1", port: proxy.address().port });
+  const c = credential();
+  updateCodexCredential(c.id, { proxyPoolId: pool.id, useGlobalProxy: false });
+  await assert.rejects(getCodexQuota({ credentialId: c.id, forceRefresh: true }), /Proxy request failed/);
+  assert.ok(greeted);
+  assert.equal(calls.length, 0);
 });
 
 test("concurrent keys and admin refresh share one WHAM request and cannot force a fresh snapshot", async () => {
