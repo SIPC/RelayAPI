@@ -106,6 +106,7 @@ import {
   deleteClaudeCredential,
   deleteCredential,
   deleteProxyPoolItem,
+  probeProxyPoolItem,
   downloadClaudeCredentialsExport,
   downloadCredentialsExport,
   finishAntigravityOAuth,
@@ -2709,6 +2710,43 @@ function ApiKeyDeleteDialog({
   );
 }
 
+function ProxyProbe({ proxy }: { proxy: ProxyPoolRecord }) {
+  const [pending, setPending] = React.useState(false);
+  const [result, setResult] = React.useState<Awaited<ReturnType<typeof probeProxyPoolItem>> | null>(null);
+
+  async function probe() {
+    setPending(true);
+    setResult(null);
+    try {
+      setResult(await probeProxyPoolItem(proxy.id));
+    } catch (error) {
+      toast.error(adminErrorMessage(error));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="flex items-center gap-3" aria-live="polite">
+      <Button type="button" size="sm" variant="outline" onClick={probe}
+        disabled={!proxy.enabled || pending} aria-label={`测试 ${proxy.name}`}>
+        {pending && <Spinner data-icon="inline-start" />}
+        {pending ? "测试中" : result ? "重测" : "测试"}
+      </Button>
+      {result && (
+        <div className="grid gap-1 text-xs tabular-nums">
+          {result.exitIp ? (
+            <span className="font-mono whitespace-normal break-all">{result.exitIp} · {result.averageMs} ms</span>
+          ) : <span className="text-destructive">探测全部失败</span>}
+          <span className={result.failures ? "text-destructive" : "text-muted-foreground"}>
+            失败率 {Math.round(result.failures * 100 / result.samples)}%（{result.failures}/{result.samples}）
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ProxyPoolSection({
   proxyPool,
   onChanged,
@@ -2792,8 +2830,8 @@ function ProxyPoolSection({
         <CardHeader>
           <CardTitle>代理池</CardTitle>
           <CardDescription>
-            集中保存 SOCKS5 / SOCKS5H 代理账密，之后可在 Codex
-            凭据设置中直接选择使用。
+            每次通过所选代理向 ipify 发起 3 次 HTTPS 请求，显示最后成功的出口 IP 和成功请求的平均耗时。
+            失败率按请求统计，不代表网络丢包率。
           </CardDescription>
           <CardAction>
             <div className="flex flex-wrap justify-end gap-2">
@@ -2838,6 +2876,7 @@ function ProxyPoolSection({
                     <TableHead>地址</TableHead>
                     <TableHead>认证</TableHead>
                     <TableHead>状态</TableHead>
+                    <TableHead>出口 IP · 平均延迟</TableHead>
                     <TableHead>最近使用</TableHead>
                     <TableHead className="text-right">操作</TableHead>
                   </TableRow>
@@ -2874,6 +2913,9 @@ function ProxyPoolSection({
                         >
                           {proxy.enabled ? "已启用" : "已停用"}
                         </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <ProxyProbe key={proxy.updatedAt} proxy={proxy} />
                       </TableCell>
                       <TableCell>
                         {formatNullableDate(proxy.lastUsedAt)}

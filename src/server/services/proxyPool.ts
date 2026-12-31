@@ -1,5 +1,7 @@
 import "server-only";
 
+import { isIP } from "node:net";
+import { proxiedFetch } from "@/src/server/net/proxy";
 import { HttpError } from "@/src/server/http/errors";
 import {
   createProxyPoolItem,
@@ -21,6 +23,45 @@ import type {
 
 export function listPublicProxyPoolItems() {
   return listProxyPoolItems();
+}
+
+export async function probeProxyPoolItem(id: string) {
+  const item = getProxyPoolItemWithSecret(id);
+  if (!item) throw notFoundError();
+  const proxy = proxyPoolItemToCredentialProxy(item);
+  // proxiedFetch uses a direct connection for disabled proxies.
+  if (!proxy.enabled) {
+    throw new HttpError(409, "proxy_disabled", "请先启用代理再测试");
+  }
+
+  const samples = 3;
+  let exitIp: string | null = null;
+  let successes = 0;
+  let totalMs = 0;
+  for (let i = 0; i < samples; i++) {
+    const start = performance.now();
+    try {
+      const response = await proxiedFetch(
+        "https://api64.ipify.org/",
+        { signal: AbortSignal.timeout(5000), redirect: "error" },
+        proxy,
+        { retry: false },
+      );
+      const ip = (await response.text()).trim();
+      if (!response.ok || !isIP(ip)) continue;
+      exitIp = ip;
+      successes++;
+      totalMs += performance.now() - start;
+    } catch {
+      // Count failed samples without returning transport errors or credentials.
+    }
+  }
+  return {
+    exitIp,
+    averageMs: successes ? Math.round(totalMs / successes) : null,
+    failures: samples - successes,
+    samples,
+  };
 }
 
 export function createPublicProxyPoolItem(input: unknown) {

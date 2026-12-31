@@ -650,6 +650,15 @@ export function updateProxyPoolItem(id: string, payload: ProxyPoolPayload) {
   );
 }
 
+export function probeProxyPoolItem(id: string) {
+  return adminRequest<{
+    exitIp: string | null;
+    averageMs: number | null;
+    failures: number;
+    samples: number;
+  }>(`/api/admin/proxy-pool/${encodePath(id)}`, { method: "POST" });
+}
+
 export function deleteProxyPoolItem(id: string) {
   return adminRequest<AdminDeleteResponse>(
     `/api/admin/proxy-pool/${encodePath(id)}`,
