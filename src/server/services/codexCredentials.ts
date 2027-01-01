@@ -30,7 +30,7 @@ import {
   getGlobalProxySetting,
   normalizeCodexUserAgentInput,
 } from "@/src/server/services/settings";
-import { getProxyPoolCredentialProxy } from "@/src/server/services/proxyPool";
+import { checkOAuthProxy, getProxyPoolCredentialProxy, oauthProxy, oauthProxyError, oauthProxyPoolId } from "@/src/server/services/proxyPool";
 import type {
   CodexCredentialRecord,
   CodexCredentialWithTokens,
@@ -66,7 +66,7 @@ const TOKEN_REFRESH_METADATA_KEYS = [
 const USAGE_HEALTH_RESET_METADATA_KEY = "usage_health_reset_at";
 let legacyImportAttempted = false;
 
-export function startOAuthLoginSession(input: { mode?: "codex" | "siwc"; credentialId?: string } = {}) {
+export async function startOAuthLoginSession(input: { mode?: "codex" | "siwc"; credentialId?: string; proxyPoolId?: string } = {}) {
   if (input.mode !== undefined && input.mode !== "codex" && input.mode !== "siwc") {
     throw new HttpError(400, "invalid_oauth_mode", "OAuth mode must be codex or siwc");
   }
@@ -74,6 +74,16 @@ export function startOAuthLoginSession(input: { mode?: "codex" | "siwc"; credent
   const credential = siwc ? getCodexCredentialWithTokens(input.credentialId || "") : null;
   if (siwc && (!credential?.tokens.access_token || !credential.tokens.refresh_token)) {
     throw new HttpError(400, "siwc_target_required", "SIWC must bind to an existing Codex OAuth credential");
+  }
+  if (siwc && input.proxyPoolId != null) {
+    throw new HttpError(400, "siwc_proxy_inherited", "SIWC 沿用当前 Codex 凭据的代理，请在凭据设置中修改");
+  }
+  const proxyPoolId = oauthProxyPoolId(credential ? (credential.proxy?.enabled ? null : credential.proxyPoolId) : input.proxyPoolId);
+  const proxy = proxyPoolId ? oauthProxy(proxyPoolId) : credential ? resolveCredentialProxy(credential) : getGlobalProxySetting();
+  const proxyCheckMs = await checkOAuthProxy(siwc ? SIWC_TOKEN_URL : TOKEN_URL, proxy);
+  if (proxyPoolId) oauthProxyPoolId(proxyPoolId);
+  if (credential && getCodexCredentialWithTokens(credential.id)?.updatedAt !== credential.updatedAt) {
+    throw new HttpError(409, "siwc_target_changed", "检测期间账号设置已变更，请重新生成链接");
   }
   const state = generateRandomState();
   const { codeVerifier, codeChallenge } = generatePkce();
@@ -98,7 +108,7 @@ export function startOAuthLoginSession(input: { mode?: "codex" | "siwc"; credent
     redirectUri,
     createdAt: new Date(createdAt).toISOString(),
     expiresAt: new Date(expiresAt).toISOString(),
-    context,
+    context: { ...context, proxyPoolId },
   });
   const params = new URLSearchParams({
     client_id: savedClientId || "dynamic_agent_client", response_type: "code", redirect_uri: redirectUri,
@@ -110,6 +120,7 @@ export function startOAuthLoginSession(input: { mode?: "codex" | "siwc"; credent
   return {
     state,
     redirectUri,
+    proxyCheckMs,
     authUrl: siwc ? `${SIWC_AUTH_URL}?${params}` : createAuthUrl({ state, codeChallenge, redirectUri }),
   };
 }
@@ -170,6 +181,7 @@ export async function finishOAuthCallback(searchParams: URLSearchParams) {
     code,
     codeVerifier: pending.codeVerifier,
     redirectUri: pending.redirectUri,
+    proxyPoolId: oauthProxyPoolId(pending.context?.proxyPoolId),
   });
 }
 
@@ -607,8 +619,8 @@ async function refreshCodexPartition(credential: CodexCredentialWithTokens, siwc
   const key = sha256(JSON.stringify([siwc ? "siwc" : "codex", clientId, refreshToken]));
   let flight = refreshFlights.get(key);
   if (!flight) {
-    flight = rotateCodexGrant(key, () => tokenRequest(body, credential.proxy, credential.proxyPoolId,
-      credential.useGlobalProxy, getEffectiveCodexUserAgent(credential), siwc));
+    flight = rotateCodexGrant(key, () => tokenRequest(body, resolveCredentialProxy(credential),
+      getEffectiveCodexUserAgent(credential), siwc));
     refreshFlights.set(key, flight);
     void flight.then(() => refreshFlights.delete(key), () => refreshFlights.delete(key));
   }
@@ -714,6 +726,7 @@ async function exchangeCodeForTokens(input: {
   code: string;
   codeVerifier: string;
   redirectUri: string;
+  proxyPoolId: string | null;
 }) {
   const body = new URLSearchParams({
     grant_type: "authorization_code",
@@ -722,12 +735,11 @@ async function exchangeCodeForTokens(input: {
     redirect_uri: input.redirectUri,
     code_verifier: input.codeVerifier,
   });
+  let response;
   try {
-    // OAuth route responses also get public metadata only.
-    return publicCredential(
-      await saveTokenResponse(await tokenRequest(body, null, null, true), null),
-    );
+    response = await tokenRequest(body, oauthProxy(input.proxyPoolId) ?? getGlobalProxySetting());
   } catch (error) {
+    if (input.proxyPoolId) oauthProxyError(error);
     logServerError(error, {
       operation: "codex.oauth.exchange_token",
       metadata: {
@@ -737,13 +749,12 @@ async function exchangeCodeForTokens(input: {
     });
     throw error;
   }
+  return publicCredential(saveTokenResponse(response, null, oauthProxyPoolId(input.proxyPoolId)));
 }
 
 async function tokenRequest(
   body: URLSearchParams,
   proxy: CredentialProxyConfig | null,
-  proxyPoolId: string | null,
-  useGlobalProxyFallback: boolean,
   userAgent = getEffectiveCodexUserAgent(),
   siwc = false,
 ) {
@@ -759,11 +770,7 @@ async function tokenRequest(
       body,
       signal: AbortSignal.timeout(Math.min(serverConfig.requestTimeoutMs, 30_000)),
     },
-    resolveCredentialProxy({
-      proxy,
-      proxyPoolId,
-      useGlobalProxy: useGlobalProxyFallback,
-    }),
+    proxy,
     { retry: false },
   );
   const text = await response.text();
@@ -797,6 +804,7 @@ async function tokenRequest(
 function saveTokenResponse(
   tokenResponse: Record<string, unknown>,
   previous: CodexCredentialWithTokens | null,
+  proxyPoolId: string | null = null,
 ) {
   const claims = decodeJwtPayload(
     stringValue(tokenResponse.id_token) || previous?.tokens.id_token || "",
@@ -825,13 +833,17 @@ function saveTokenResponse(
   const planType =
     stringValue(codexAuth?.chatgpt_plan_type) || previous?.planType || "";
   const id = previous?.id || createCredentialId({ email, accountId, tokens });
+  const existing = proxyPoolId ? getCodexCredentialWithTokens(id) : null;
   const saved = upsertCodexCredential({
     id,
     email,
     accountId,
     planType,
     tokens,
-    metadata: { imported_from: previous?.metadata?.imported_from || undefined },
+    metadata: {
+      imported_from: previous?.metadata?.imported_from || undefined,
+      ...(proxyPoolId && !existing?.proxyPoolId && !existing?.proxy?.enabled ? { proxy_pool_id: proxyPoolId } : {}),
+    },
   });
   if (!saved) {
     throw new Error("Failed to save Codex credential");
@@ -855,9 +867,17 @@ async function finishSiwcCallback(code: string, callbackClientId: string, pendin
     return current;
   };
   const credential = target();
+  const poolId = credential.proxy?.enabled ? null : credential.proxyPoolId;
+  if (context.proxyPoolId && poolId !== context.proxyPoolId) {
+    throw new HttpError(409, "siwc_target_changed", "账号代理已变更，请重新生成授权链接");
+  }
+  const proxy = poolId ? oauthProxy(poolId) : resolveCredentialProxy(credential);
   const response = await tokenRequest(new URLSearchParams({ grant_type: "authorization_code", client_id: clientId,
     code, code_verifier: pending.codeVerifier, redirect_uri: pending.redirectUri, resource: SIWC_RESOURCE }),
-  credential.proxy, credential.proxyPoolId, credential.useGlobalProxy, getEffectiveCodexUserAgent(credential), true);
+  proxy, getEffectiveCodexUserAgent(credential), true).catch(error => {
+    if (proxy?.enabled) oauthProxyError(error);
+    throw error;
+  });
   const saved = withCodexCredentialWrite(() => saveSiwcResponse(target(), response, clientId, stringValue(context.deviceId), true));
   return publicCredential(saved);
 }

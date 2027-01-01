@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { registerHooks } from "node:module";
+import { Readable } from "node:stream";
 import { after, afterEach, beforeEach, test } from "node:test";
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-claude-oauth-"));
@@ -91,14 +92,35 @@ function assertAxios(init, accessToken) {
   } else assert.equal(init.method, "POST");
 }
 async function login() {
-  const session = service.startClaudeOAuthLoginSession();
+  const session = await service.startClaudeOAuthLoginSession();
   return service.finishClaudeOAuthCallback(service.parseClaudeOAuthCallbackInput(
     `http://localhost:54545/callback?code=synthetic-code&state=${session.state}`,
   ));
 }
 
+test("Claude login pins token, profile and roles to the selected pool and preserves an existing binding", async () => {
+  const { createPublicProxyPoolItem } = await import("../src/server/services/proxyPool.ts");
+  const create = port => createPublicProxyPoolItem({ name: "synthetic", host: "127.0.0.1", port });
+  const first = create(1081), second = create(1082);
+  const calls = [];
+  globalThis.__claudeOAuthProxyFetch = async (url, init) => {
+    calls.push([init.method, url, init.agent.proxy.port]);
+    if (init.method === "HEAD") return { status: 405, headers: new Headers() };
+    const body = url === TOKEN_URL ? { access_token: "synthetic", refresh_token: "synthetic" } : profile;
+    return { status: 200, headers: new Headers(), body: Readable.from([JSON.stringify(body)]) };
+  };
+  for (const pool of [first, second]) {
+    const { state, authUrl } = await service.startClaudeOAuthLoginSession({ proxyPoolId: pool.id });
+    assert.ok(!authUrl.includes(pool.id));
+    assert.deepEqual(calls.splice(0), [["HEAD", TOKEN_URL, pool.port]]);
+    const saved = await service.finishClaudeOAuthCallback(new URLSearchParams({ code: "synthetic", state }));
+    assert.deepEqual(calls.splice(0), [["POST", TOKEN_URL, pool.port], ["GET", PROFILE_URL, pool.port], ["GET", ROLES_URL, pool.port]]);
+    assert.equal(getClaudeCredentialWithTokens(saved.id).proxyPoolId, first.id);
+  }
+});
+
 test("login uses CPA authorize scope, ordered code exchange, Axios calls and profile-before-roles", async () => {
-  const session = service.startClaudeOAuthLoginSession();
+  const session = await service.startClaudeOAuthLoginSession();
   const auth = new URL(session.authUrl);
   assert.equal(auth.origin + auth.pathname, "https://claude.ai/oauth/authorize");
   assert.equal(auth.searchParams.get("scope"), `org:create_api_key ${scope}`);

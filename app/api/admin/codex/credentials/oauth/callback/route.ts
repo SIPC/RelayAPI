@@ -1,4 +1,4 @@
-import { errorToResponse } from "@/src/server/http/errors";
+import { errorToResponse, HttpError } from "@/src/server/http/errors";
 import {
   finishOAuthCallback,
   parseOAuthCallbackInput,
@@ -16,6 +16,9 @@ export async function POST(request: Request) {
     const body = await request.json();
     const callbackInput = getCallbackInput(body);
     const searchParams = parseOAuthCallbackInput(callbackInput);
+    if (body?.expectedState && body.expectedState !== searchParams.get("state")) {
+      throw new HttpError(400, "oauth_state_mismatch", "回调与当前授权链接不匹配，请使用最新链接");
+    }
     return Response.json(await finishOAuthCallback(searchParams));
   } catch (error) {
     return errorToResponse(error, {

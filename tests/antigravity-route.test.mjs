@@ -99,7 +99,10 @@ function request(pathname, body, headers = {}) {
 
 test("Antigravity OAuth, CPA request shape, 429 failover and every relay protocol", async () => {
   const admin = { cookie: WEB_SESSION_COOKIE + "=" + createWebSessionToken(), "content-type": "application/json" };
-  assert.equal(start(request("/oauth/start", {})).status, 401);
+  assert.equal((await start(request("/oauth/start", {}))).status, 401);
+  const unsupported = await start(request("/oauth/start", { proxyPoolId: "synthetic" }, admin));
+  assert.equal(unsupported.status, 400);
+  assert.equal((await unsupported.json()).error.code, "oauth_proxy_unsupported");
   const accounts = { a: { refreshes: 0 }, b: { refreshes: 0 } };
   const onboardBodies = [];
   const inference = [];
@@ -167,7 +170,7 @@ test("Antigravity OAuth, CPA request shape, 429 failover and every relay protoco
   };
 
   async function login(code) {
-    const response = start(request("/oauth/start", {}, admin));
+    const response = await start(request("/oauth/start", {}, admin));
     assert.equal(response.status, 200);
     const { authUrl, redirectUri, state } = await response.json();
     const auth = new URL(authUrl);

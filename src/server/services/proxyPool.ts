@@ -6,6 +6,7 @@ import { HttpError } from "@/src/server/http/errors";
 import {
   createProxyPoolItem,
   deleteProxyPoolItem,
+  getProxyPoolItemById,
   getProxyPoolItemWithSecret,
   listProxyPoolItems,
   markProxyPoolItemUsed,
@@ -119,6 +120,50 @@ export function removePublicProxyPoolItem(id: string) {
   if (!deleteProxyPoolItem(id)) {
     throw notFoundError();
   }
+}
+
+// OAuth cannot fall back to another exit after an administrator chose one.
+export function oauthProxyPoolId(value: unknown): string | null {
+  if (value == null || value === "") return null;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new HttpError(400, "invalid_oauth_proxy", "请选择有效的代理池节点");
+  }
+  const id = value.trim();
+  if (!getProxyPoolItemById(id)?.enabled) {
+    throw new HttpError(409, "oauth_proxy_unavailable", "授权代理已停用或不存在，请重新选择并生成链接");
+  }
+  return id;
+}
+
+export function oauthProxy(id: string | null) {
+  if (!id) return null;
+  const proxy = getProxyPoolCredentialProxy(id);
+  if (!proxy) throw new HttpError(409, "oauth_proxy_unavailable", "授权代理已停用或不存在，请重新选择并生成链接");
+  return proxy;
+}
+
+export async function checkOAuthProxy(url: string, proxy: CredentialProxyConfig | null) {
+  if (!proxy?.enabled) return;
+  const start = performance.now();
+  const signal = AbortSignal.timeout(5000);
+  try {
+    // Token endpoints normally reject an unauthenticated HEAD. No grant is sent.
+    const response = await proxiedFetch(url, { method: "HEAD", redirect: "manual", signal }, proxy, { retry: false });
+    if (response.status === 407 || response.status >= 500) {
+      throw new HttpError(502, "oauth_proxy_check_failed", `代理检测失败：授权服务返回 HTTP ${response.status}，请重试或更换节点`);
+    }
+    return Math.round(performance.now() - start);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, "oauth_proxy_check_failed", signal.aborted
+      ? "代理检测超时（5 秒），请重试或更换节点"
+      : "无法通过代理连接授权服务，请检查节点后重试");
+  }
+}
+
+export function oauthProxyError(error: unknown): never {
+  if (error instanceof HttpError) throw error;
+  throw new HttpError(502, "oauth_proxy_failed", "通过授权代理请求失败，请检查节点并重新生成链接");
 }
 
 export function getProxyPoolCredentialProxy(

@@ -3700,6 +3700,7 @@ function CredentialsSection({
         onOpenChange={setOauthOpen}
         onCompleted={onRefreshData}
         provider="codex"
+        proxyPool={proxyPool}
       />
       {siwcTarget && (
         <OAuthDialog
@@ -4290,6 +4291,7 @@ function ClaudeCredentialsPanel({
         onOpenChange={setOauthOpen}
         onCompleted={onRefreshData}
         provider="claude"
+        proxyPool={proxyPool}
       />
     </>
   );
@@ -6016,17 +6018,23 @@ function OAuthDialog({
   onOpenChange,
   open,
   provider,
+  proxyPool = [],
   siwcCredentialId,
 }: {
   onCompleted: () => Promise<unknown>;
   onOpenChange: (open: boolean) => void;
   open: boolean;
   provider: "codex" | "claude" | "antigravity";
+  proxyPool?: ProxyPoolRecord[];
   siwcCredentialId?: string;
 }) {
   const [pending, setPending] = React.useState(false);
   const [session, setSession] = React.useState<OAuthStartResponse | null>(null);
+  const [startError, setStartError] = React.useState("");
+  const [checking, setChecking] = React.useState(false);
   const [callbackUrl, setCallbackUrl] = React.useState("");
+  const [proxyPoolId, setProxyPoolId] = React.useState("");
+  const unavailable = !!proxyPoolId && !proxyPool.some(item => item.id === proxyPoolId && item.enabled);
 
   const providerLabel = siwcCredentialId ? "Sign in with ChatGPT (SIWC)" : channelProviderLabel(provider);
   const callbackPlaceholder =
@@ -6040,14 +6048,20 @@ function OAuthDialog({
 
   async function startOAuth() {
     setPending(true);
+    setChecking(provider !== "antigravity");
+    setStartError("");
+    setSession(null);
+    setCallbackUrl("");
     try {
       const start = { claude: startClaudeOAuth, codex: startCodexOAuth, antigravity: startAntigravityOAuth }[provider];
-      const started = siwcCredentialId ? await startCodexOAuth({ mode: "siwc", credentialId: siwcCredentialId }) : await start();
+      const started = siwcCredentialId ? await startCodexOAuth({ mode: "siwc", credentialId: siwcCredentialId })
+        : await start({ proxyPoolId: proxyPoolId || undefined });
       setSession(started);
       toast.success("OAuth 链接已生成");
     } catch (error) {
-      toast.error(adminErrorMessage(error));
+      setStartError(adminErrorMessage(error));
     } finally {
+      setChecking(false);
       setPending(false);
     }
   }
@@ -6062,10 +6076,11 @@ function OAuthDialog({
     setPending(true);
     try {
       const finish = { claude: finishClaudeOAuth, codex: finishCodexOAuth, antigravity: finishAntigravityOAuth }[provider];
-      await finish(trimmed);
+      await finish(trimmed, session?.state);
       await onCompleted();
       setCallbackUrl("");
       setSession(null);
+      setProxyPoolId("");
       onOpenChange(false);
       toast.success(`${providerLabel} 凭据已连接`);
     } catch (error) {
@@ -6089,18 +6104,41 @@ function OAuthDialog({
           </DialogHeader>
 
           <FieldGroup>
+            {!siwcCredentialId && provider !== "antigravity" && (
+              <Field>
+                <FieldLabel htmlFor="oauth-proxy">授权代理（可选）</FieldLabel>
+                <select id="oauth-proxy" disabled={pending} value={proxyPoolId}
+                  className="h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm focus-visible:ring-3 focus-visible:ring-ring/50"
+                  onChange={event => {
+                    setProxyPoolId(event.target.value);
+                    setStartError("");
+                    setSession(null);
+                    setCallbackUrl("");
+                  }}>
+                  <option value="">默认（全局代理未启用时直连）</option>
+                  {unavailable && <option disabled value={proxyPoolId}>所选节点不可用，请重新选择</option>}
+                  {proxyPool.filter(item => item.enabled).map(item => (
+                    <option key={item.id} value={item.id}>{item.name} · {item.host}:{item.port}</option>
+                  ))}
+                </select>
+                <FieldDescription>
+                  {proxyPoolId ? "生成链接前先检测代理，失败不直连。新账号自动绑定，已有绑定保持不变。"
+                    : "重新授权时保留账号原有绑定。若换取令牌也需走同一节点，请在生成链接前选中它。"}
+                </FieldDescription>
+              </Field>
+            )}
             <Field orientation="horizontal">
               <FieldContent>
                 <FieldLabel>OAuth 链接</FieldLabel>
                 <FieldDescription>
-                  服务端会创建临时 PKCE state，并持久化到数据库以跨进程完成
-                  callback。
+                  {siwcCredentialId ? "Relay 沿用当前 Codex 账号的代理。" : provider === "antigravity" ? "Antigravity 暂不支持代理池授权。" : null}
+                  登录页使用浏览器自己的网络，Relay 不会更改浏览器代理。
                 </FieldDescription>
               </FieldContent>
               <Button
                 type="button"
                 variant="outline"
-                disabled={pending}
+                disabled={pending || unavailable}
                 onClick={startOAuth}
               >
                 {pending ? (
@@ -6108,12 +6146,18 @@ function OAuthDialog({
                 ) : (
                   <PlusIcon data-icon="inline-start" />
                 )}
-                生成链接
+                {checking ? "检测代理中" : startError ? "重试生成链接" : "生成链接"}
               </Button>
             </Field>
 
+            {startError && <p role="alert" className="text-sm text-destructive">{startError}</p>}
             {session && (
               <div className="grid gap-3 rounded-xl border bg-muted/40 p-3">
+                {session.proxyCheckMs != null && (
+                  <p role="status" className="text-sm font-medium text-emerald-700 dark:text-emerald-400">
+                    代理已连通授权服务 · {session.proxyCheckMs} ms
+                  </p>
+                )}
                 <div className="grid gap-1">
                   <div className="text-sm font-medium">Auth URL</div>
                   <Textarea
@@ -6174,8 +6218,8 @@ function OAuthDialog({
             >
               取消
             </Button>
-            <Button type="submit" disabled={pending || !callbackUrl.trim()}>
-              {pending && <Spinner data-icon="inline-start" />}
+            <Button type="submit" disabled={pending || !!startError || unavailable || (!!proxyPoolId && !session) || !callbackUrl.trim()}>
+              {pending && !checking && <Spinner data-icon="inline-start" />}
               完成连接
             </Button>
           </DialogFooter>

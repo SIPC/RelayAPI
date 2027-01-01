@@ -10,7 +10,8 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   try {
     requireWebRequest(request);
-    return Response.json(startClaudeOAuthLoginSession());
+    const body = await request.text();
+    return Response.json(await startClaudeOAuthLoginSession(body ? JSON.parse(body) : {}));
   } catch (error) {
     return errorToResponse(error, {
       operation: "claude.oauth.start",

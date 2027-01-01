@@ -13,7 +13,7 @@ export async function GET(request: Request) {
   }
 
   try {
-    const session = startOAuthLoginSession();
+    const session = await startOAuthLoginSession();
     return new Response(renderOAuthLogin(session), {
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });

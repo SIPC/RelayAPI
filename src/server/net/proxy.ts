@@ -86,7 +86,7 @@ async function doProxyFetch(
 
   const headers = new Headers();
   response.headers.forEach((value, name) => headers.append(name, value));
-  const body = response.body
+  const body = init.method !== "HEAD" && response.body
     ? wrapProxyBodyStream(response.body as unknown as NodeReadableBody)
     : null;
 

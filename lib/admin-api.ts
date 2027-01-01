@@ -209,6 +209,7 @@ export type OAuthStartResponse = {
   state: string;
   redirectUri: string;
   authUrl: string;
+  proxyCheckMs?: number;
 };
 
 export type CodexQuotaStatus =
@@ -532,19 +533,19 @@ export function getQuotaBurn(provider: "claude" | "codex", id: string) {
   );
 }
 
-export function startClaudeOAuth() {
+export function startClaudeOAuth(input: { proxyPoolId?: string } = {}) {
   return adminRequest<OAuthStartResponse>(
     "/api/admin/claude/credentials/oauth/start",
-    { method: "POST" },
+    { method: "POST", body: input },
   );
 }
 
-export function finishClaudeOAuth(callbackUrl: string) {
+export function finishClaudeOAuth(callbackUrl: string, expectedState?: string) {
   return adminRequest<ClaudeCredentialRecord>(
     "/api/admin/claude/credentials/oauth/callback",
     {
       method: "POST",
-      body: { callbackUrl },
+      body: { callbackUrl, expectedState },
     },
   );
 }
@@ -610,19 +611,19 @@ export function getCredentialQuota(
   );
 }
 
-export function startCodexOAuth(input: { mode?: "codex" | "siwc"; credentialId?: string } = {}) {
+export function startCodexOAuth(input: { mode?: "codex" | "siwc"; credentialId?: string; proxyPoolId?: string } = {}) {
   return adminRequest<OAuthStartResponse>(
     "/api/admin/codex/credentials/oauth/start",
     { method: "POST", body: input },
   );
 }
 
-export function finishCodexOAuth(callbackUrl: string) {
+export function finishCodexOAuth(callbackUrl: string, expectedState?: string) {
   return adminRequest<CodexCredentialRecord>(
     "/api/admin/codex/credentials/oauth/callback",
     {
       method: "POST",
-      body: { callbackUrl },
+      body: { callbackUrl, expectedState },
     },
   );
 }

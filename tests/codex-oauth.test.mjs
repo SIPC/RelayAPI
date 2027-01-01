@@ -17,6 +17,9 @@ for (const key of ["RELAY_GLOBAL_SOCKS_PROXY", "RELAY_GLOBAL_PROXY", "CODEX_PROX
 const root = new URL("../", import.meta.url);
 const hooks = { resolve(specifier, context, nextResolve) {
   if (specifier === "server-only") return { url: "data:text/javascript,export {};", shortCircuit: true };
+  if (specifier === "node-fetch") return {
+    url: "data:text/javascript,export default (...args) => globalThis.__codexProxyFetch(...args);", shortCircuit: true,
+  };
   if (specifier.startsWith("@/")) return nextResolve(new URL(specifier.slice(2) + ".ts", root).href, context);
   return nextResolve(specifier, context);
 } };
@@ -34,7 +37,7 @@ beforeEach(() => {
   globalThis.fetch = () => { throw new Error("Unexpected network call"); };
   console.error = () => {};
 });
-afterEach(() => { globalThis.fetch = originalFetch; console.error = originalError; });
+afterEach(() => { delete globalThis.__codexProxyFetch; globalThis.fetch = originalFetch; console.error = originalError; });
 after(() => { db.close(); getLogDb().close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
 function imported(id = "one", extra = {}) {
   return service.importCodexCredentialFromJson({ id, access_token: `outer-access-${id}`, refresh_token: `outer-refresh-${id}`,
@@ -146,9 +149,50 @@ test("provably pre-connect failure can retry, terminal rejection cannot", async 
   assert.equal(calls, 2);
 });
 
+test("Codex and SIWC refuse disabled OAuth proxies without a direct token exchange", async () => {
+  const { createPublicProxyPoolItem, patchPublicProxyPoolItem } = await import("../src/server/services/proxyPool.ts");
+  const pool = createPublicProxyPoolItem({ name: "synthetic", host: "127.0.0.1", port: 1081 });
+  imported();
+  service.patchCodexCredentialRouting("one", { proxyPoolId: pool.id });
+  const calls = [];
+  globalThis.__codexProxyFetch = async (url, init) => {
+    calls.push([url, init.method, init.agent.proxy.port, init.body, new Headers(init.headers).get("authorization")]);
+    return { status: 204, headers: new Headers() };
+  };
+  const sessions = [await service.startOAuthLoginSession({ proxyPoolId: pool.id }),
+    await service.startOAuthLoginSession({ mode: "siwc", credentialId: "one" })];
+  assert.deepEqual(calls, ["https://auth.openai.com/oauth/token", "https://auth.openai.com/api/accounts/oauth/token"]
+    .map(url => [url, "HEAD", pool.port, undefined, null]));
+  patchPublicProxyPoolItem(pool.id, { enabled: false });
+  let direct = 0;
+  globalThis.fetch = async () => { direct++; return Response.json(token()); };
+  await assert.rejects(service.startOAuthLoginSession({ proxyPoolId: pool.id }), { code: "oauth_proxy_unavailable" });
+  for (const { state } of sessions) {
+    await assert.rejects(service.finishOAuthCallback(new URLSearchParams({ code: "test", state, client_id: "issued" })),
+      { code: "oauth_proxy_unavailable" });
+  }
+  assert.equal(direct, 0);
+});
+
+test("failed OAuth proxy checks create no session and never fall back to direct", async () => {
+  const { createPublicProxyPoolItem } = await import("../src/server/services/proxyPool.ts");
+  const pool = createPublicProxyPoolItem({ name: "synthetic", host: "127.0.0.1", port: 1082 });
+  let direct = 0;
+  globalThis.fetch = async () => { direct++; return new Response(); };
+  for (const status of [0, 407, 503]) {
+    globalThis.__codexProxyFetch = async () => {
+      if (!status) throw new Error("connection refused");
+      return { status, headers: new Headers() };
+    };
+    await assert.rejects(service.startOAuthLoginSession({ proxyPoolId: pool.id }), { code: "oauth_proxy_check_failed" });
+  }
+  assert.equal(direct, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM oauth_pending_states").get().n, 0);
+});
+
 test("SIWC binding persists PKCE across workers, preserves outer tokens and reuses registration", async () => {
   imported();
-  const started = service.startOAuthLoginSession({ mode: "siwc", credentialId: "one" });
+  const started = await service.startOAuthLoginSession({ mode: "siwc", credentialId: "one" });
   const url = new URL(started.authUrl);
   assert.equal(url.origin + url.pathname, "https://auth.openai.com/api/accounts/authorize");
   assert.equal(url.searchParams.get("client_id"), "dynamic_agent_client");
@@ -176,7 +220,7 @@ test("SIWC binding persists PKCE across workers, preserves outer tokens and reus
   assert.equal(Date.parse(saved.tokens.siwc.expires_at) - Date.parse(saved.tokens.siwc.expired), 180_000);
   assert.ok(!JSON.stringify(db.prepare("SELECT * FROM codex_credentials").get()).includes("rotated-access"));
   await assert.rejects(service.finishOAuthCallback(new URLSearchParams({ code: "test", state: started.state })), { code: "expired_oauth_state" });
-  const again = service.startOAuthLoginSession({ mode: "siwc", credentialId: "one" });
+  const again = await service.startOAuthLoginSession({ mode: "siwc", credentialId: "one" });
   const reauth = new URL(again.authUrl);
   assert.equal(reauth.searchParams.get("client_id"), "oaiapp_new");
   assert.equal(reauth.searchParams.has("agent_name_hint"), false);
@@ -188,8 +232,8 @@ test("SIWC binding persists PKCE across workers, preserves outer tokens and reus
 test("SIWC binding rejects superseded, deleted and replaced targets and mismatched registrations", async () => {
   for (const kind of ["superseded", "deleted", "replaced", "client-id"]) {
     imported("target", kind === "client-id" ? { siwc: siwc() } : {});
-    const session = service.startOAuthLoginSession({ mode: "siwc", credentialId: "target" });
-    if (kind === "superseded") service.startOAuthLoginSession({ mode: "siwc", credentialId: "target" });
+    const session = await service.startOAuthLoginSession({ mode: "siwc", credentialId: "target" });
+    if (kind === "superseded") await service.startOAuthLoginSession({ mode: "siwc", credentialId: "target" });
     if (kind === "deleted") repo.deleteCodexCredential("target");
     if (kind === "replaced") imported("target", { account_id: "different-account" });
     await assert.rejects(service.finishOAuthCallback(new URLSearchParams({ code: "test", state: session.state, client_id: "oaiapp_other" })),

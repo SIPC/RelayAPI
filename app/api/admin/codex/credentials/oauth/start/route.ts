@@ -12,7 +12,7 @@ export async function POST(request: Request) {
     requireWebRequest(request);
     const body = await request.text();
     const input = body ? JSON.parse(body) : {};
-    return Response.json(startOAuthLoginSession(input));
+    return Response.json(await startOAuthLoginSession(input));
   } catch (error) {
     return errorToResponse(error, {
       operation: "codex.oauth.start",

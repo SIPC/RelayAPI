@@ -23,7 +23,7 @@ import {
   saveOAuthPendingState,
   takeOAuthPendingState,
 } from "@/src/server/repositories/oauthPendingStates";
-import { getProxyPoolCredentialProxy } from "@/src/server/services/proxyPool";
+import { checkOAuthProxy, getProxyPoolCredentialProxy, oauthProxy, oauthProxyError, oauthProxyPoolId } from "@/src/server/services/proxyPool";
 import {
   getGlobalProxySetting,
   normalizeCodexUserAgentInput,
@@ -66,42 +66,29 @@ const TOKEN_REFRESH_METADATA_KEYS = [
 ] as const;
 const USAGE_HEALTH_RESET_METADATA_KEY = "usage_health_reset_at";
 
-interface PendingOAuthState {
-  codeVerifier: string;
-  codeChallenge: string;
-  redirectUri: string;
-  createdAt: number;
-  expiresAt: number;
-}
-
-const pendingStates = new Map<string, PendingOAuthState>();
-
-export function startClaudeOAuthLoginSession() {
+export async function startClaudeOAuthLoginSession(input: { proxyPoolId?: string } = {}) {
+  const proxyPoolId = oauthProxyPoolId(input.proxyPoolId);
+  const proxyCheckMs = await checkOAuthProxy(TOKEN_URL, oauthProxy(proxyPoolId) ?? getGlobalProxySetting());
+  if (proxyPoolId) oauthProxyPoolId(proxyPoolId);
   const state = generateRandomState();
   const { codeVerifier, codeChallenge } = generatePkce();
   const redirectUri = serverConfig.claudeRedirectUri;
   const createdAt = Date.now();
   const expiresAt = createdAt + OAUTH_STATE_TTL_MS;
-  pendingStates.set(state, {
-    codeVerifier,
-    codeChallenge,
-    redirectUri,
-    createdAt,
-    expiresAt,
-  });
   saveOAuthPendingState({
     state,
     provider: "claude",
+    context: { proxyPoolId },
     codeVerifier,
     codeChallenge,
     redirectUri,
     createdAt: new Date(createdAt).toISOString(),
     expiresAt: new Date(expiresAt).toISOString(),
   });
-  prunePendingStates();
   return {
     state,
     redirectUri,
+    proxyCheckMs,
     authUrl: createAuthUrl({ state, codeChallenge, redirectUri }),
   };
 }
@@ -140,7 +127,7 @@ export async function finishClaudeOAuthCallback(searchParams: URLSearchParams) {
       "OAuth callback must include code and state",
     );
   }
-  const pending = takePendingClaudeOAuthState(state);
+  const pending = takeOAuthPendingState(state, "claude");
   if (!pending) {
     throw new HttpError(
       400,
@@ -153,6 +140,7 @@ export async function finishClaudeOAuthCallback(searchParams: URLSearchParams) {
     state,
     codeVerifier: pending.codeVerifier,
     redirectUri: pending.redirectUri,
+    proxyPoolId: oauthProxyPoolId(pending.context?.proxyPoolId),
   });
 }
 
@@ -595,27 +583,20 @@ async function exchangeCodeForTokens(input: {
   state: string;
   codeVerifier: string;
   redirectUri: string;
+  proxyPoolId: string | null;
 }) {
+  let response;
   try {
-    return publicClaudeCredential(
-      await saveClaudeTokenResponse(
-        await tokenRequest(
-          {
-            grant_type: "authorization_code",
-            code: input.code,
-            redirect_uri: input.redirectUri,
-            client_id: CLIENT_ID,
-            code_verifier: input.codeVerifier,
-            state: input.state,
-          },
-          null,
-          null,
-          true,
-        ),
-        null,
-      ),
-    );
+    response = await tokenRequest({
+      grant_type: "authorization_code",
+      code: input.code,
+      redirect_uri: input.redirectUri,
+      client_id: CLIENT_ID,
+      code_verifier: input.codeVerifier,
+      state: input.state,
+    }, oauthProxy(input.proxyPoolId) ?? getGlobalProxySetting());
   } catch (error) {
+    if (input.proxyPoolId) oauthProxyError(error);
     logServerError(error, {
       operation: "claude.oauth.exchange_token",
       metadata: {
@@ -625,6 +606,7 @@ async function exchangeCodeForTokens(input: {
     });
     throw error;
   }
+  return publicClaudeCredential(saveClaudeTokenResponse(response, null, oauthProxyPoolId(input.proxyPoolId)));
 }
 
 async function refreshClaudeCredentialWithTokens(id: string) {
@@ -689,9 +671,7 @@ async function refreshClaudeTokenOnce(credential: ClaudeCredentialWithTokens, to
         refresh_token: credential.tokens.refresh_token,
         scope: OAUTH_SCOPE,
       },
-      credential.proxy,
-      credential.proxyPoolId,
-      credential.useGlobalProxy,
+      resolveClaudeCredentialProxy(credential),
     );
   } catch (error) {
     if (!(error instanceof HttpError && error.code === "claude_token_request_failed")) {
@@ -725,9 +705,7 @@ function claudeOAuthHeaders() {
 
 async function tokenRequest(
   body: Record<string, unknown>,
-  proxy: CredentialProxyConfig | null,
-  proxyPoolId: string | null,
-  useGlobalProxyFallback: boolean,
+  resolvedProxy: CredentialProxyConfig | null,
 ) {
   const response = await proxiedFetch(
     TOKEN_URL,
@@ -737,11 +715,7 @@ async function tokenRequest(
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(Math.min(serverConfig.requestTimeoutMs, 30_000)),
     },
-    resolveClaudeCredentialProxy({
-      proxy,
-      proxyPoolId,
-      useGlobalProxy: useGlobalProxyFallback,
-    }),
+    resolvedProxy,
     { retry: false },
   );
   const text = await response.text();
@@ -773,7 +747,6 @@ async function tokenRequest(
   if (!parsed || !stringValue(parsed.access_token)) {
     throw new HttpError(502, "claude_token_response_invalid", "Claude token response is invalid");
   }
-  const resolvedProxy = resolveClaudeCredentialProxy({ proxy, proxyPoolId, useGlobalProxy: useGlobalProxyFallback });
   try {
     const profile = objectValue(await fetchClaudeOAuthControlPlane(PROFILE_URL, stringValue(parsed.access_token), resolvedProxy));
     const account = objectValue(profile?.account);
@@ -879,6 +852,7 @@ function stableClaudeAccountUUID(id: string) {
 function saveClaudeTokenResponse(
   tokenResponse: Record<string, unknown>,
   previous: ClaudeCredentialWithTokens | null,
+  proxyPoolId: string | null = null,
 ) {
   const now = new Date();
   const expiresIn = numberValue(tokenResponse.expires_in) || 3600;
@@ -910,12 +884,14 @@ function saveClaudeTokenResponse(
   const previousOrganizationType = stringValue(previous?.metadata.organization_type);
   const clearStaleTier = organizationType && previousOrganizationType && organizationType !== previousOrganizationType;
   const id = previous?.id || createCredentialId({ email, accountId, tokens });
+  const existing = proxyPoolId ? getClaudeCredentialWithTokens(id) : null;
   const saved = upsertClaudeCredential({
     id,
     email,
     accountId,
     tokens,
     metadata: {
+      ...(proxyPoolId && !existing?.proxyPoolId && !existing?.proxy?.enabled ? { proxy_pool_id: proxyPoolId } : {}),
       account_uuid: accountId || undefined,
       organization_uuid: stringValue(organization?.uuid) || previous?.metadata.organization_uuid,
       organization_name: stringValue(organization?.name) || previous?.metadata.organization_name,
@@ -1378,28 +1354,6 @@ function exportClaudeCredentialJson(credential: ClaudeCredentialWithTokens) {
     created_at: credential.createdAt,
     updated_at: credential.updatedAt,
   };
-}
-
-function takePendingClaudeOAuthState(state: string) {
-  prunePendingStates();
-  const memoryPending = pendingStates.get(state);
-  if (memoryPending) {
-    pendingStates.delete(state);
-    takeOAuthPendingState(state, "claude");
-    if (memoryPending.expiresAt > Date.now()) {
-      return memoryPending;
-    }
-  }
-  return takeOAuthPendingState(state, "claude");
-}
-
-function prunePendingStates() {
-  const now = Date.now();
-  for (const [state, pending] of pendingStates) {
-    if (pending.expiresAt <= now) {
-      pendingStates.delete(state);
-    }
-  }
 }
 
 function generatePkce() {
