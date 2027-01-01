@@ -91,6 +91,74 @@ const send = (channel, options = {}, body = payload, endpoint = "/responses") =>
   channel, stream: true, sourceHeaders: new Headers(), ...options,
 });
 
+test("Dubias pins the proxy, limits each round to three serial POSTs and requires consecutive evidence", async t => {
+  const { claimProbe, runProbe, finishProbe, dubiasSnapshot } = await import("../src/server/services/dubias.ts");
+  const model = "gpt-6.3-astra";
+  const id = randomUUID();
+  upsertCodexCredential({ id, email: "probe@example.invalid", accountId: "probe", planType: "pro",
+    tokens: { access_token: "probe-synthetic", expired: "2099-01-01T00:00:00Z" }, metadata: {} });
+  const channel = createChannel({ provider: "codex", credentialId: id, baseUrl, modelAllowlist: [model] });
+  const target = { credential: id, model };
+  const seen = [];
+  let active = 0, peak = 0, fail = false;
+  const mock = http.createServer(async (req,res) => {
+    peak = Math.max(peak, ++active);
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push([req.headers.authorization, JSON.parse(body)]);
+    if (seen.length === 5) patchCodexCredentialRouting(id, { proxy: null });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    active--;
+    if (fail) { res.writeHead(429); return res.end(); }
+    const frame = terminal({ model });
+    frame.response.usage = { input_tokens: 13, output_tokens: 29 };
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(`data: ${JSON.stringify(frame)}\n\n`);
+  });
+  const socks = net.createServer(socket => socket.once("data", () => {
+    socket.write(Buffer.from([5,0]));
+    socket.once("data", () => {
+      socket.write(Buffer.from([5,0,0,1,127,0,0,1,0,0]));
+      mock.emit("connection",socket);
+    });
+  }));
+  socks.listen(0,"127.0.0.1");
+  await once(socks,"listening");
+  t.after(() => { mock.closeAllConnections(); socks.close(); patchCodexCredentialRouting(id,{enabled:false}); });
+  patchCodexCredentialRouting(id, { proxy:`socks5://127.0.0.1:${socks.address().port}`, fastEnabled:true, httpToWebsockets:true });
+  const latest = () => dubiasSnapshot().rows.find(row => row.credential === id).runs[0];
+  const start = Date.now(), period = 6 * 3600_000;
+  const job = claimProbe(undefined,start);
+  assert.equal(job.channel.id,channel.id);
+  assert.equal(claimProbe(target,start),undefined);
+  await runProbe(job);
+  assert.equal(seen.length,3,JSON.stringify(latest()));
+  assert.equal(peak,1);
+  for (const [auth, body] of seen) {
+    assert.equal(auth,"Bearer probe-synthetic");
+    assert.equal(body.model,model);
+    assert.equal(body.service_tier,undefined);
+  }
+  assert.equal(latest().tokens,126);
+  assert.equal(latest().state,"insufficient");
+  assert.equal(claimProbe(undefined,start+period-1),undefined);
+  assert.equal(claimProbe(target,start+599999),undefined);
+  fail = true;
+  await runProbe(claimProbe(undefined,start+period));
+  assert.equal(seen.length,4);
+  assert.equal(latest().state,"failed");
+  const score = { candidate:"gpt-6-luna", probability:.97, valid:true, replay:false };
+  for (const [i, [change, expected]] of [[{},"watch"],[{replay:true},"insufficient"],[{},"watch"],[{},"alert"],[{candidate:model},"consistent"]].entries()) {
+    finishProbe(claimProbe(target,start+(i+2)*period), "bank", { ...score, ...change });
+    assert.equal(latest().state, expected);
+  }
+  fail = false;
+  await runProbe(claimProbe(target,start+7*period));
+  assert.equal(seen.length,5);
+  assert.equal(latest().reason,"绑定代理不可用");
+  assert.equal(getMainDb().prepare("SELECT count(*) n FROM credential_leases WHERE credential_id=?").get(id).n,0);
+});
+
 test("Pro 5x aliases enable Fast, persist the switch, and forward priority", async () => {
   for (const planType of ["prolite", "pro-lite", "pro_lite"]) {
     const channel = fixture({}, planType);

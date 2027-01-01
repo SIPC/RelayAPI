@@ -907,6 +907,16 @@ function migrateLogDb(db: DatabaseSync) {
     addColumnIfMissing(database, "request_logs", "model_evidence_json", "TEXT");
     database.exec("CREATE INDEX IF NOT EXISTS idx_request_logs_model_status ON request_logs(model_match_status, started_at)");
   });
+  applyMigration(db, "020_dubias", `
+    CREATE TABLE dubias_runs (
+      id INTEGER PRIMARY KEY, credential TEXT NOT NULL, channel TEXT NOT NULL, model TEXT NOT NULL,
+      started INTEGER NOT NULL, manual INTEGER NOT NULL, state TEXT NOT NULL,
+      samples INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0,
+      candidate TEXT, probability REAL, reason TEXT, bank TEXT
+    ) STRICT;
+    CREATE INDEX dubias_target ON dubias_runs(credential, model, started DESC);
+    CREATE UNIQUE INDEX dubias_single ON dubias_runs(state) WHERE state='running';
+  `);
 }
 
 function addColumnIfMissing(

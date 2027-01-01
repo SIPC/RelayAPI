@@ -278,7 +278,7 @@ test("invalid first mirror falls through; transport and oversized candidates pre
 
 test("startup refresh is immediate, nonblocking and repeats every three hours on an unref timer", { timeout: 5000 }, async (t) => {
   const catalog = await import("../src/server/codex/clientCatalog.ts?startup");
-  const exports = ["installCachingDns", "initializeWebAccessKey", "startCodexCredentialRefreshScheduler", "startClaudeCredentialRefreshScheduler", "startClaudeQuotaScheduler", "startCodexUpgradeServer", "getAdminOverviewStats"];
+  const exports = ["installCachingDns", "initializeWebAccessKey", "startCodexCredentialRefreshScheduler", "startClaudeCredentialRefreshScheduler", "startClaudeQuotaScheduler", "startDubiasScheduler", "startCodexUpgradeServer", "getAdminOverviewStats"];
   const stubs = `data:text/javascript,${encodeURIComponent(exports.map(name => `export async function ${name}() {}`).join("\n"))}`;
   const hook = registerHooks({ resolve(specifier, context, nextResolve) {
     if (context.parentURL?.includes("/instrumentation.ts") && specifier.startsWith("./src/server/")) {

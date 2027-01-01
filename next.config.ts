@@ -3,7 +3,7 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   output: "standalone",
   outputFileTracingIncludes: {
-    "/*": ["./scripts/observation-writer.mjs", "./scripts/model-*.mjs", "./bin/claude-transport", "./transport/licenses/*", "./transport/claude/LICENSE-CPA", "./transport/claude/NOTICE"],
+    "/*": ["./scripts/observation-writer.mjs", "./scripts/dubias.mjs", "./vendor/dubias/*", "./bin/claude-transport", "./transport/licenses/*", "./transport/claude/LICENSE-CPA", "./transport/claude/NOTICE"],
   },
   serverExternalPackages: ["ws"],
   async rewrites() {

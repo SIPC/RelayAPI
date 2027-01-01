@@ -15,6 +15,8 @@ export async function register() {
     startCodexCredentialRefreshScheduler();
     startClaudeCredentialRefreshScheduler();
     startClaudeQuotaScheduler();
+    const { startDubiasScheduler } = await import("./src/server/services/dubias");
+    startDubiasScheduler();
     const { ensureCodexClientCatalog } = await import("./src/server/codex/clientCatalog");
     const refreshCodexClientCatalog = () => void ensureCodexClientCatalog().catch(() => {});
     refreshCodexClientCatalog();

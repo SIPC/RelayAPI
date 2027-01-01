@@ -116,6 +116,7 @@ export async function codexFetch(
     channel: ChannelRecord;
     promptCacheKey?: string | null;
     socket?: CodexSocket;
+    probe?: { route?: string };
     caller?: string;
     native?: boolean;
     signal?: AbortSignal;
@@ -140,7 +141,7 @@ export async function codexFetch(
     payload,
     input.sourceHeaders.get("session_id") || input.sourceHeaders.get("session-id") || input.promptCacheKey,
   );
-  const httpToWebsocket = !input.socket && !directImages && upstreamPath === "/responses" &&
+  const httpToWebsocket = !input.probe && !input.socket && !directImages && upstreamPath === "/responses" &&
     credential.metadata.http_to_websockets === true;
   const ephemeralSocket = httpToWebsocket ? new CodexSocket() : undefined;
   const socket = input.socket || ephemeralSocket;
@@ -152,7 +153,7 @@ export async function codexFetch(
   const preparePayload = () => directImages
     ? structuredClone(payload)
     : prepareCodexPayloadForUpstream(payload, {
-        fastServiceTier: shouldUsePriorityServiceTier(credential),
+        fastServiceTier: !input.probe && shouldUsePriorityServiceTier(credential),
         promptCacheKey,
         planType: credential.planType,
         transport: input.socket && useWebSocket ? "websocket" : "http",
@@ -169,8 +170,15 @@ export async function codexFetch(
   const proxy = resolveCredentialProxy({
     proxy: credential.proxy,
     proxyPoolId: credential.proxyPoolId,
-    useGlobalProxy: credential.useGlobalProxy,
+    useGlobalProxy: credential.useGlobalProxy && !(input.probe && credential.proxyPoolId),
   });
+  if (input.probe) {
+    const route = JSON.stringify([credential.proxyPoolId, proxy]);
+    input.probe.route ??= route;
+    if (input.probe.route !== route || ((credential.proxyPoolId || credential.useGlobalProxy || credential.proxy?.enabled) && !proxy?.enabled)) {
+      throw new HttpError(503, "probe_proxy_unavailable", "绑定代理不可用");
+    }
+  }
   const baseUrl = publicApi && /^https:\/\/chatgpt\.com\/backend-api\/codex\/?$/.test(input.channel.baseUrl)
     ? "https://api.openai.com/v1" : input.channel.baseUrl;
   const url = toCodexUrl(baseUrl, upstreamPath);
@@ -241,7 +249,7 @@ export async function codexFetch(
   }
   const json = codexJsonParts(upstreamPayload);
   let compressed: Blob | undefined;
-  if (url === "https://chatgpt.com/backend-api/codex/responses" && json.estimatedBytes >= 1024 * 1024) {
+  if (!input.probe && url === "https://chatgpt.com/backend-api/codex/responses" && json.estimatedBytes >= 1024 * 1024) {
     compressed = input.timing
       ? await input.timing.timeAsync("compress_zstd", "压缩上游请求", () => compressJson(json.parts()))
       : await compressJson(json.parts());
@@ -251,8 +259,8 @@ export async function codexFetch(
     const signal = input.signal ? AbortSignal.any([input.signal, timeoutSignal]) : timeoutSignal;
     const post = async (body: string | Blob) => {
       const trace = attempt(directImages ? "unsupported" : input.stream ? "responses_sse" : "responses_json");
-      const result = await proxiedFetch(url, { method: "POST", headers, body, signal }, proxy,
-        Object.keys(multiValueHeaders).length ? { multiValueHeaders } : {});
+      const result = await proxiedFetch(url, { method: "POST", headers, body, signal, ...(input.probe && { redirect: "error" as const }) }, proxy,
+        input.probe ? { retry: false } : Object.keys(multiValueHeaders).length ? { multiValueHeaders } : {});
       trace?.http(result.headers, result.status);
       return result;
     };

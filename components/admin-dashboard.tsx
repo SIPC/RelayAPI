@@ -688,7 +688,7 @@ export function AdminDashboard({
       icon: FileTextIcon,
       count: requestLogs.length,
     },
-    { id: "models", label: "模型观测", description: "行为与参考", icon: ActivityIcon },
+    { id: "models", label: "模型抽检", description: "Dubias 数字指纹", icon: ActivityIcon },
     {
       id: "settings",
       label: "设置",
@@ -8253,7 +8253,7 @@ function ModelDiagnostics({ report: r }: { report: NonNullable<RequestLogDetail[
     </div>}
     <div className="border-t pt-3 text-xs">同账号、同转发模型近 7 天最近 {r.total} 次成功尝试（{r.requests} 个请求，最多 500 次）</div>
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs"><span>声明可见 {rate(r.visible,r.total)}</span><span>可比声明不同 {rate(r.mismatch,r.comparable)}</span><span>可见首字 {rate(r.timed,r.total)}</span><span>节奏样本 {rate(r.eligible,r.total)}</span></div>
-    <div className="text-xs text-muted-foreground">上游声明不能证明执行模型。行为变化与参考匹配请查看「模型观测」的分组窗口。</div>
+    <div className="text-xs text-muted-foreground">上游声明不能证明执行模型。「模型抽检」使用独立请求，不代表本次请求的执行模型。</div>
   </section>;
 }
 
