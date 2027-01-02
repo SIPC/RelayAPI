@@ -1132,7 +1132,7 @@ async function forwardSelectedApiRequest(input: {
   let response: Response;
   try {
     response = await forwardApiKeyRequest({
-      request: input.request, channel, credential,
+      request: input.request, callerId: input.apiKey.id, channel, credential,
       operation: input.operation, payload, timing: input.timing,
       captureBody: getFullRequestLoggingSetting(), onResult: report,
     });

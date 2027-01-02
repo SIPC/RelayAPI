@@ -50,6 +50,18 @@ Codex 和 Claude OAuth 以 CPA `49290bdec9e0` 为对照；Claude 保留 Relay �
 
 回归验证使用临时数据库、合成凭据和本机模拟上游：`pnpm test`。实际账号可用性需要部署后验证。
 
+### OpenCode Go 会话
+
+使用已开通 Go 的 API Key。OpenAI 兼容渠道的 Base URL 填 `https://opencode.ai/inference/go/openai/v1`，Anthropic 渠道填 `https://opencode.ai/inference/go/anthropic/v1`。Relay 会追加接口路径。
+
+按[官方要求](https://opencode.ai/docs/console/go/#where-can-i-use-it)，编程代理应使用自己的 `User-Agent`。Relay 仅向 `https://opencode.ai` 的 `/inference/go/` 和旧版 `/zen/go/` 路径透传该头和已有的 `x-opencode-session`、Claude Code 的 `x-claude-code-session-id` 或 Codex 的 `session_id`、`session-id`。
+
+下游无需另配 Go 会话头。若上述会话头均缺失，Relay 优先从 `x-conversation-id`、`x-thread-id`、`x-session-id` 等请求头或请求体中的 `conversation_id`、`conversation.id`、`thread_id`、`session_id` 等字段（也支持 `metadata` 中的对应 ID）生成 `x-opencode-session`，按 Relay Key 隔离。
+
+没有对话 ID 时，Relay 结合 Relay Key、系统指令和 `messages` 或 `input` 中从首条用户消息起的前 8 条有效消息匹配历史。追加消息沿用原 ID，已见历史出现不同分支时分配新 ID。匹配缓存仅在当前进程保存摘要和随机 ID，最多 4096 条，每条闲置 1 小时失效。
+
+相同开场在出现差异前无法区分，前 8 条完全相同的对话可能共用 ID。截断历史、改写系统指令、切换进程或缓存失效可能换 ID。需要严格区分时请传稳定的对话 ID。没有用户消息也没有标识时，Go 仍可能拒绝请求。
+
 ### 对话响应中的账号额度
 
 以上对话接口在 JSON 和 SSE 响应头中返回本次所选上游账号的额度快照，正文格式保持兼容。例如：

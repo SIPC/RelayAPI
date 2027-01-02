@@ -39,6 +39,7 @@ function fixture(overrides = {}) {
     proxy: null, useGlobalProxy: false, proxyPoolId: null, ...overrides.credential,
   };
   return {
+    callerId: "relay-key-a",
     request: new Request("http://relay.test/v1/chat/completions", { headers: {
       authorization: "Bearer downstream-only", cookie: "private=downstream", "x-api-key": "downstream-key",
       "chatgpt-account-id": "downstream-account", "x-claude-code-session-id": "downstream-session",
@@ -95,6 +96,112 @@ function sseResponse(text, size = 7, ending = "close") {
   return new Response(stream(text, size, ending), { headers: { "content-type": "text/event-stream; charset=utf-8", "request-id": "req_mock" } });
 }
 const claudeUsage = { promptTokens: 10, completionTokens: 4, totalTokens: 14, cachedTokens: 3, cacheWriteTokens: 2 };
+
+test("OpenCode Go preserves caller sessions and agent only on the Go origin and path", async (t) => {
+  const calls = mockFetch(t, (_, { headers }) => headers.get("accept") === "text/event-stream"
+    ? sseResponse(claudeSse()) : Response.json({ ok: true }));
+  for (const [provider, operation, path, name] of [
+    ["openai", "chat", "inference/go/openai/v1", "x-opencode-session"],
+    ["openai", "responses", "inference/go/openai/v1", "session_id"],
+    ["anthropic", "messages", "inference/go/anthropic/v1", "x-claude-code-session-id"],
+    ["openai", "chat", "zen/go/v1", "x-opencode-session"],
+  ]) {
+    const input = fixture({ provider, operation, captureBody: true });
+    input.channel.baseUrl = `https://opencode.ai/${path}`;
+    input.payload.stream = provider === "anthropic";
+    input.request = new Request(input.request.url, { headers: { [name]: "real-session", "user-agent": "my-agent/2", cookie: "private" } });
+    const { response, results } = await forward(input);
+    const body = await response.text();
+    assert.match(body, input.payload.stream ? /message_stop/ : /"ok":true/);
+    const headers = calls.at(-1).headers;
+    assert.equal(headers.get(name), "real-session");
+    assert.equal(headers.get("user-agent"), "my-agent/2");
+    assert.equal(headers.has("cookie"), false);
+    assert.equal(results[0].forwardedHeaders[name], "[REDACTED]");
+  }
+  for (const baseUrl of ["https://opencode.ai/inference/openai/v1", "https://opencode.ai/inference/go-other/v1",
+    "https://opencode.ai.example/inference/go/openai/v1", "http://opencode.ai/inference/go/openai/v1"]) {
+    const input = fixture();
+    input.channel.baseUrl = baseUrl;
+    input.request.headers.set("x-opencode-session", "private");
+    input.request.headers.set("session_id", "private");
+    await (await forward(input)).response.text();
+    for (const name of ["user-agent", "x-opencode-session", "session_id", "x-claude-code-session-id"]) {
+      assert.equal(calls.at(-1).headers.has(name), false, baseUrl);
+    }
+  }
+});
+
+test("OpenCode Go derives a stable session per conversation and Relay key across JSON and SSE", async (t) => {
+  const calls = mockFetch(t, (_, { headers }) => headers.get("accept") === "text/event-stream"
+    ? sseResponse("data: [DONE]\n\n") : Response.json({ ok: true }));
+  async function send(id, callerId, streaming = false, extra = {}) {
+    const input = fixture({ callerId, request: new Request("http://relay.test/", { headers: extra }) });
+    input.channel.baseUrl = "https://opencode.ai/inference/go/openai/v1";
+    input.payload.metadata = { thread_id: id };
+    input.payload.stream = streaming;
+    if (streaming) input.payload.messages.push({ role: "user", content: "next" });
+    await (await forward(input)).response.text();
+    return calls.at(-1).headers.get("x-opencode-session");
+  }
+  const first = await send("thread-a", "key-a");
+  assert.ok(first && first !== "thread-a");
+  assert.equal(await send("thread-a", "key-a", true), first);
+  assert.equal(await send(undefined, "key-a", false, { "x-conversation-id": "thread-a" }), first);
+  assert.notEqual(await send("thread-b", "key-a"), first);
+  assert.notEqual(await send("thread-a", "key-b"), first);
+  assert.equal(await send("thread-a", "key-a", false, { "x-opencode-session": "original" }), "original");
+  assert.equal(await send("thread-a", "key-a", false, { session_id: "native" }), null);
+});
+
+test("OpenCode Go matches growing histories and separates branches with the same opening", async (t) => {
+  const calls = mockFetch(t, (_, { headers }) => headers.get("accept") === "text/event-stream"
+    ? sseResponse("data: [DONE]\n\n") : Response.json({ ok: true }));
+  async function send(payload, callerId = "a", baseUrl = "https://opencode.ai/inference/go/openai/v1") {
+    const input = fixture({ callerId, request: new Request("http://relay.test/"),
+      operation: payload.input ? "responses" : "chat", payload: { model: "test", ...payload } });
+    input.channel.baseUrl = baseUrl;
+    await (await forward(input)).response.text();
+    const headers = calls.at(-1).headers;
+    assert.equal(headers.has("user-agent"), false);
+    return headers.get("x-opencode-session");
+  }
+  const first = { role: "user", content: "private opening" };
+  const system = { role: "system", content: "workspace A" };
+  const tail = [{ role: "assistant", content: "ok" }, { role: "user", content: "continue" }];
+  const start = { messages: [system, first] };
+  const id = await send(start);
+  assert.ok(id && !id.includes(first.content));
+  assert.equal(await send({ messages: [system, first, ...tail], stream: true }), id);
+  const branch = [system, first, tail[0], { role: "user", content: "different question" }];
+  const other = await send({ messages: branch });
+  assert.ok(other && other !== id);
+  assert.equal(await send({ messages: [...branch, ...tail] }), other);
+  assert.equal(await send({ messages: [system, first, ...tail, ...tail] }), id);
+  assert.equal(await send({ messages: [system, first, ...tail, ...tail, ...tail, ...tail] }), id);
+  assert.equal(await send({ messages: [system, first, ...tail, ...tail, ...tail, ...tail, ...tail] }), id);
+  assert.notEqual(await send({ messages: [system, { role: "user", content: "another" }] }), id);
+  assert.notEqual(await send({ messages: [{ ...system, content: "workspace B" }, first] }), id);
+  assert.notEqual(await send(start, "b"), id);
+  assert.equal(await send(start, "a", "https://api.example/v1"), null);
+  const responses = await send({ input: first.content });
+  assert.ok(responses);
+  assert.equal(await send({ input: [{ role: "user", content: [{ type: "input_text", text: first.content }] }, ...tail] }), responses);
+});
+
+test("OpenCode Go does not infer a session from a cache key alone and preserves rejection", async (t) => {
+  const calls = mockFetch(t, Response.json({ error: "missing x-opencode-session" }, { status: 400 }));
+  const input = fixture({ request: new Request("http://relay.test/") });
+  input.channel.baseUrl = "https://opencode.ai/inference/go/openai/v1";
+  input.payload.messages = [];
+  input.payload.prompt_cache_key = "not-a-session";
+  const { response } = await forward(input);
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /missing x-opencode-session/);
+  for (const name of ["user-agent", "x-opencode-session", "session_id", "x-claude-code-session-id"]) {
+    assert.equal(calls[0].headers.has(name), false);
+  }
+});
 
 for (const [operation, path] of [
   ["chat", "/chat/completions"], ["responses", "/responses"],

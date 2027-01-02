@@ -23,6 +23,7 @@ import type {
 import {
   copyApiUpstreamHeaders,
   fetchApiUpstream,
+  GO_SESSION_HEADERS,
   forwardedPayloadSnapshot,
   redactText,
   redactValue,
@@ -53,6 +54,7 @@ export interface ApiKeyRelayResult {
 
 export async function forwardApiKeyRequest(input: {
   request: Request;
+  callerId: string;
   channel: ChannelRecord;
   credential: UpstreamCredentialWithSecret;
   operation: UpstreamOperation;
@@ -91,6 +93,7 @@ export async function forwardApiKeyRequest(input: {
   const upstream = await fetchApiUpstream({
     ...input,
     baseUrl: input.channel.baseUrl,
+    source: json,
     payload,
     anthropicBeta,
     stream: downstreamStream || converted,
@@ -104,7 +107,7 @@ export async function forwardApiKeyRequest(input: {
   const capture = new BodyCapture(Boolean(input.captureBody));
   const usage = new UsageTracker(credential.provider === "anthropic");
   const forwardedHeaders = Object.fromEntries(upstream.headers);
-  for (const name of ["authorization", "x-api-key"]) {
+  for (const name of ["authorization", "x-api-key", ...GO_SESSION_HEADERS]) {
     if (name in forwardedHeaders) forwardedHeaders[name] = "[REDACTED]";
   }
   let reported = false;

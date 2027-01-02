@@ -1,5 +1,7 @@
 import "server-only";
 
+import { createHash, randomUUID } from "node:crypto";
+import { record, stableUuid, text } from "@/src/server/claude/wire";
 import { serverConfig } from "@/src/server/config/env";
 import { startAttempt } from "@/src/server/http/modelTrace";
 import { HttpError } from "@/src/server/http/errors";
@@ -14,6 +16,48 @@ import type {
   UpstreamCredentialWithSecret,
   UpstreamOperation,
 } from "@/src/shared/types/entities";
+
+export const GO_SESSION_HEADERS = ["x-opencode-session", "x-claude-code-session-id", "session_id", "session-id"];
+
+// Keep only digests of observed histories. A shorter, already extended history
+// must not claim a second branch when its later messages differ.
+const goHistories = new Map<string, { id: string; extended: boolean; expires: number }>();
+
+function goHistorySession(callerId: string, source: Record<string, unknown>) {
+  const items = source.messages ?? source.input;
+  const messages = typeof items === "string" ? [{ role: "user", content: items }] : items;
+  if (!Array.isArray(messages)) return;
+  const hash = createHash("sha256").update(JSON.stringify([callerId, source.system, source.instructions]));
+  const prefixes: string[] = [];
+  for (const item of messages) {
+    const message = record(item);
+    if (!message) continue;
+    const role = message.role ?? message.type;
+    const content = message.content ?? message.output ?? message.arguments ?? message.tool_calls;
+    const parts = Array.isArray(content) ? content.map(part => record(part)?.text ?? part) : [content];
+    if (!parts.some(Boolean)) continue;
+    hash.update(JSON.stringify([role, parts]));
+    if (role === "user" || prefixes.length) prefixes.push(hash.copy().digest("hex"));
+    if (prefixes.length === 8) break;
+  }
+  const key = prefixes.at(-1);
+  if (!key) return;
+  const now = Date.now();
+  let id: string | undefined;
+  for (const prefix of prefixes.reverse()) {
+    const previous = goHistories.get(prefix);
+    if (!previous || previous.expires <= now) continue;
+    if (prefix === key || !previous.extended) id = previous.id;
+    if (prefix !== key) previous.extended = true;
+    break;
+  }
+  const entry = goHistories.get(key);
+  id ??= randomUUID();
+  goHistories.delete(key);
+  goHistories.set(key, { id, extended: entry?.id === id && entry.extended, expires: now + 3_600_000 });
+  if (goHistories.size > 4096) goHistories.delete(goHistories.keys().next().value!);
+  return id;
+}
 
 const PATHS: Record<ApiUpstreamProvider, Partial<Record<UpstreamOperation, string>>> = {
   openai: {
@@ -49,6 +93,8 @@ export function apiUpstreamUrl(provider: ApiUpstreamProvider, baseUrl: string, o
 
 export async function fetchApiUpstream(input: {
   request: Request;
+  callerId: string;
+  source?: Record<string, unknown>;
   baseUrl: string;
   channel?: { id: string };
   credential: UpstreamCredentialWithSecret;
@@ -64,6 +110,27 @@ export async function fetchApiUpstream(input: {
   const url = apiUpstreamUrl(credential.provider, input.baseUrl, input.operation);
   if (!credential.apiKey?.trim()) throw new HttpError(400, "missing_upstream_key", "API upstream credential has no key");
   const headers = new Headers({ Accept: input.stream ? "text/event-stream" : "application/json" });
+  // Go recognizes native Claude Code and Codex sessions before any gateway fallback.
+  const target = new URL(url);
+  if (target.origin === "https://opencode.ai" && /^\/(?:inference|zen)\/go\//.test(target.pathname)) {
+    const incoming = input.request.headers;
+    for (const name of ["user-agent", ...GO_SESSION_HEADERS]) {
+      const value = incoming.get(name);
+      if (value) headers.set(name, value);
+    }
+    if (!GO_SESSION_HEADERS.some(name => headers.has(name)) && input.source) {
+      // Prefer explicit identifiers from the original request before protocol conversion.
+      const source = input.source;
+      const metadata = record(source.metadata);
+      const session = [incoming.get("x-conversation-id"), incoming.get("conversation-id"), incoming.get("conversation_id"),
+        incoming.get("x-thread-id"), incoming.get("thread-id"), incoming.get("x-session-id"),
+        source.conversation_id, record(source.conversation)?.id, source.conversation, source.thread_id, source.session_id,
+        metadata?.conversation_id, metadata?.thread_id, metadata?.session_id].map(text).find(Boolean);
+      const id = session ? stableUuid(JSON.stringify(["opencode-go", input.callerId, session]))
+        : goHistorySession(input.callerId, source);
+      if (id) headers.set("x-opencode-session", id);
+    }
+  }
   if (credential.provider === "openai") {
     headers.set("Authorization", `Bearer ${credential.apiKey}`);
   } else {
